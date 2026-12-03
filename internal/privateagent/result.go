@@ -24,6 +24,8 @@ type Result struct {
 	ResponseHeaders     map[string]string `json:"response_headers"`
 	// ConfirmToken is set on the answer to a confirm job (ConfirmJob.Token).
 	ConfirmToken string `json:"confirm_token,omitempty"`
+	// ErrorState is sent only when the check could not run (icmp_unavailable): Observe then records no verdict.
+	ErrorState string `json:"error_state,omitempty"`
 }
 
 // NewResult turns an outcome into a result for the check, stamped with the time the check started.
@@ -40,6 +42,7 @@ func NewResult(check httpcheck.Check, out httpcheck.Outcome, checkedAt time.Time
 		DownloadMs:     out.DownloadMs,
 		ErrorMessage:   textOrNil(out.ErrorMessage),
 		FailureReason:  textOrNil(out.FailureReason),
+		ErrorState:     out.ErrorState,
 	}
 	if out.BodySnippet != "" {
 		r.ResponseBodySnippet = &out.BodySnippet

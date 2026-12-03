@@ -1,0 +1,52 @@
+{
+  "cases": [
+    {
+      "name": "tcp port only",
+      "type": "tcp",
+      "form": {"target_host": "DB.internal.", "target_port": "5432"},
+      "url": "tcp://db.internal:5432",
+      "check": {"host": "db.internal", "port": 5432, "send_string": null, "expected_response": null},
+      "parsed": {"Host": "db.internal", "Port": 5432, "SendString": "", "ExpectedResponse": ""}
+    },
+    {
+      "name": "tcp with send and expect",
+      "type": "tcp",
+      "form": {"target_host": "10.0.0.5", "target_port": "25", "target_send": "EHLO observe\r\n", "target_expect": "250"},
+      "url": "tcp://10.0.0.5:25",
+      "check": {"host": "10.0.0.5", "port": 25, "send_string": "EHLO observe\r\n", "expected_response": "250"},
+      "parsed": {"Host": "10.0.0.5", "Port": 25, "SendString": "EHLO observe\r\n", "ExpectedResponse": "250"}
+    },
+    {
+      "name": "tcp ipv6",
+      "type": "tcp",
+      "form": {"target_host": "fd00::1", "target_port": "443"},
+      "url": "tcp://[fd00::1]:443",
+      "check": {"host": "fd00::1", "port": 443, "send_string": null, "expected_response": null},
+      "parsed": {"Host": "fd00::1", "Port": 443}
+    },
+    {
+      "name": "ping",
+      "type": "ping",
+      "form": {"target_host": "Router.Lan"},
+      "url": "icmp://router.lan",
+      "check": {"host": "router.lan", "count": 3},
+      "parsed": {"Host": "router.lan", "Count": 3}
+    },
+    {
+      "name": "dns defaults to the system resolver",
+      "type": "dns",
+      "form": {"target_host": "example.internal", "target_record_type": "a", "target_expected": " 10.0.0.5 "},
+      "url": "dns://example.internal/A",
+      "check": {"name": "example.internal", "record_type": "A", "expected": "10.0.0.5", "resolver": null},
+      "parsed": {"Name": "example.internal", "RecordType": "A", "Expected": "10.0.0.5", "Resolver": ""}
+    },
+    {
+      "name": "dns with a chosen resolver",
+      "type": "dns",
+      "form": {"target_host": "example.internal", "target_record_type": "MX", "target_resolver": "10.0.0.2:5353"},
+      "url": "dns://example.internal/MX",
+      "check": {"name": "example.internal", "record_type": "MX", "expected": null, "resolver": "10.0.0.2:5353"},
+      "parsed": {"Name": "example.internal", "RecordType": "MX", "Expected": "", "Resolver": "10.0.0.2:5353"}
+    }
+  ]
+}

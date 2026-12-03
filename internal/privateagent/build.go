@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/shaferllc/observe-agent/internal/httpcheck"
+	"github.com/shaferllc/observe-agent/internal/netcheck"
 	"github.com/shaferllc/observe-agent/internal/policy"
 	"github.com/shaferllc/observe-agent/internal/transport"
 )
@@ -74,6 +75,10 @@ func New(cfg Config, version string, logger *log.Logger) (*Agent, error) {
 			UserAgent:   httpcheck.DefaultUserAgent,
 			// With defaultConcurrent checks in flight at once this keeps the agent's peak memory in the tens of MB.
 			MaxBodyBytes: MaxCheckBodyBytes,
+		},
+		Net: &netcheck.Runner{
+			Policy: pol,
+			Dial:   pol.DialContext(dialer),
 		},
 		Sched:  NewScheduler(),
 		Sender: &Sender{},
