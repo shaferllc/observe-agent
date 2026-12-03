@@ -3,17 +3,21 @@
 <plist version="1.0">
 <dict>
   <key>Label</key><string>live.observe.private-agent</string>
+  <!-- The agent runs as its own unprivileged account, never as root. install-private-agent.sh creates it. -->
+  <key>UserName</key><string>_observe</string>
+  <key>GroupName</key><string>_observe</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/sh</string>
-    <string>-c</string>
-    <string>set -a; . /etc/observe-private-agent.env; set +a; exec /usr/local/bin/observe-private-agent</string>
+    <string>/usr/local/bin/observe-private-agent</string>
   </array>
+  <!-- The settings are passed as plain values (no shell reads them): the installer fills in the next line from the validated /etc/observe-private-agent.env. -->
   <key>EnvironmentVariables</key>
   <dict>
     <key>OBSERVE_STATE_DIR</key><string>/usr/local/var/observe-private-agent</string>
+    <!-- ENVIRONMENT -->
   </dict>
   <key>RunAtLoad</key><true/>
+  <!-- launchd has no "do not restart after exit 3" (revoked): the 60 second throttle keeps a revoked agent quiet. -->
   <key>ThrottleInterval</key><integer>60</integer>
   <key>KeepAlive</key>
   <dict>

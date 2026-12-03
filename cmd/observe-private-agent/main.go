@@ -4,13 +4,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/shaferllc/observe-agent/internal/privateagent"
@@ -26,6 +29,7 @@ func run() int {
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	once := flag.String("once", "", "run the check for this monitor id now, print the result as JSON and exit (nothing is posted)")
 	checkConfig := flag.Bool("check-config", false, "validate the configuration, state directory and connection to Observe, then exit")
+	tokenStdin := flag.Bool("enroll-token-stdin", false, "read the enroll token from the first line of standard input (instead of OBSERVE_ENROLL_TOKEN)")
 	flag.Parse()
 
 	if *showVersion {
@@ -40,6 +44,15 @@ func run() int {
 			logger.Print(p)
 		}
 		return 2
+	}
+
+	if *tokenStdin {
+		line, _ := bufio.NewReader(io.LimitReader(os.Stdin, 4096)).ReadString('\n')
+		cfg.EnrollToken = strings.TrimSpace(line)
+		if !strings.HasPrefix(cfg.EnrollToken, "obe_enroll_") {
+			logger.Print("-enroll-token-stdin: standard input did not start with an enroll token (obe_enroll_…)")
+			return 2
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -327,7 +327,13 @@ func (c *Client) sendOnce(ctx context.Context, method, path string, body []byte,
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	payload, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	payload, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if len(payload) > maxResponseBytes {
+		payload = payload[:maxResponseBytes]
+		if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+			return resp.StatusCode, resp.Header, fmt.Errorf("Observe's answer to %s is larger than %d MB, more than this agent reads: too many checks are assigned to it (move some to another agent)", path, maxResponseBytes>>20)
+		}
+	}
 
 	if resp.StatusCode == http.StatusNotModified {
 		return resp.StatusCode, resp.Header, nil

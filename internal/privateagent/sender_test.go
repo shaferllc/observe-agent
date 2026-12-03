@@ -3,12 +3,14 @@ package privateagent
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -169,5 +171,119 @@ func TestSenderCapsTheBuffer(t *testing.T) {
 	}
 	if s.Pending() != 3 || s.buf.Items()[0].ID != "id2" {
 		t.Fatalf("pending %d first %s", s.Pending(), s.buf.Items()[0].ID)
+	}
+}
+
+func TestSenderBufferIsBoundedByBytesAsWellAsCount(t *testing.T) {
+	s := &Sender{}
+	s.init()
+	big := strings.Repeat("x", 1<<20)
+	for i := 0; i < 200; i++ {
+		r := resultAt(i, sendClock)
+		r.ResponseBodySnippet = &big
+		s.Enqueue(r)
+	}
+	if got := s.Pending(); got >= 100 || got < 1 {
+		t.Fatalf("200 results of 1 MB were kept: %d (64 MB cap)", got)
+	}
+	items := s.buf.Items()
+	if items[len(items)-1].ID != "id199" {
+		t.Fatalf("the newest result must be kept, got %s", items[len(items)-1].ID)
+	}
+	if s.buf.Bytes() > MaxBufferedBytes+resultWeight(items[0]) {
+		t.Fatalf("buffer holds %d bytes", s.buf.Bytes())
+	}
+}
+
+func spoolIDs(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var r Result
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("bad spool line %q: %v", line, err)
+		}
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+func TestSenderSpoolAppendsNewResultsAndShutdownLeavesOnlyUnsentOnes(t *testing.T) {
+	f := newFakeObserve(t)
+	spool := filepath.Join(t.TempDir(), "spool.jsonl")
+	posts := 0
+	f.set(func() {
+		f.resultsHook = func(ResultsRequest) (int, string) {
+			posts++
+			if posts == 1 {
+				return 0, "" // the first batch of two goes through
+			}
+			return http.StatusInternalServerError, ""
+		}
+	})
+	s := testSender(t, f, spool)
+	s.Enqueue(resultAt(1, sendClock))
+	s.Enqueue(resultAt(2, sendClock))
+	s.mu.Lock()
+	if err := s.saveSpoolLocked(); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Unlock()
+	before, _ := os.Stat(spool)
+
+	s.Enqueue(resultAt(3, sendClock))
+	s.mu.Lock()
+	_ = s.saveSpoolLocked()
+	s.mu.Unlock()
+	after, _ := os.Stat(spool)
+	if got := spoolIDs(t, spool); strings.Join(got, ",") != "id1,id2,id3" || after.Size() <= before.Size() {
+		t.Fatalf("spool %v", got)
+	}
+	// Nothing new: nothing is written.
+	s.mu.Lock()
+	_ = s.saveSpoolLocked()
+	s.mu.Unlock()
+	if again, _ := os.Stat(spool); again.Size() != after.Size() {
+		t.Fatal("an unchanged buffer must not grow the spool")
+	}
+
+	// Two are sent (the third post fails); the file still lists them until the final save drops them.
+	s.maxBatch = 2
+	s.Flush(context.Background())
+	if s.Pending() != 1 {
+		t.Fatalf("pending %d", s.Pending())
+	}
+	if err := s.SaveSpool(); err != nil {
+		t.Fatal(err)
+	}
+	if got := spoolIDs(t, spool); strings.Join(got, ",") != "id3" {
+		t.Fatalf("after the shutdown save the spool holds %v", got)
+	}
+}
+
+func TestSenderSpoolIsCompactedWhenMostOfItHasBeenSent(t *testing.T) {
+	f := newFakeObserve(t)
+	spool := filepath.Join(t.TempDir(), "spool.jsonl")
+	s := testSender(t, f, spool)
+	for i := 0; i < 1500; i++ {
+		s.Enqueue(resultAt(i, sendClock))
+	}
+	s.mu.Lock()
+	_ = s.saveSpoolLocked()
+	s.mu.Unlock()
+	s.Flush(context.Background()) // sends everything but leaves the file as it was
+	s.Enqueue(resultAt(5000, sendClock))
+	s.mu.Lock()
+	err := s.saveSpoolLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := spoolIDs(t, spool); len(got) != 1 || got[0] != "id5000" {
+		t.Fatalf("a mostly-sent spool must be rewritten, got %d lines", len(got))
 	}
 }

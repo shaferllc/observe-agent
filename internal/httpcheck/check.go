@@ -29,6 +29,11 @@ const (
 	DefaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 	maxDownloadBytes = 10 * 1024 * 1024
+	// maxResponseHeaderBytes bounds the response headers a target can make the agent hold: a hostile one cannot send
+	// megabytes of them.
+	maxResponseHeaderBytes = 64 << 10
+	// MaxRedirectsLimit is the most redirects a check may follow, whatever the assignment asks for.
+	MaxRedirectsLimit = 20
 	// MaxSnippetBytes caps the body returned for a failing check.
 	MaxSnippetBytes = 1024
 	// MaxHeaderValueBytes caps one returned response header value.
@@ -120,7 +125,7 @@ func (c *Check) UnmarshalJSON(data []byte) error {
 		URL:             text("url"),
 		Method:          strings.ToUpper(text("method")),
 		ExpectedCodes:   expectedCodesText(raw, get),
-		MaxRedirects:    number("max_redirects", 5),
+		MaxRedirects:    clampRedirects(number("max_redirects", 5)),
 		UserAgent:       text("user_agent"),
 	}
 	if c.Type == "" {
@@ -157,6 +162,17 @@ func (c *Check) UnmarshalJSON(data []byte) error {
 		}
 	}
 	return nil
+}
+
+// clampRedirects keeps a redirect limit within 0..MaxRedirectsLimit.
+func clampRedirects(n int) int {
+	if n > MaxRedirectsLimit {
+		return MaxRedirectsLimit
+	}
+	if n < 0 {
+		return 0
+	}
+	return n
 }
 
 func expectedCodesText(raw map[string]json.RawMessage, get func(string) (json.RawMessage, bool)) string {
@@ -222,21 +238,25 @@ type Runner struct {
 	CaptureBody bool
 	UserAgent   string
 	Now         func() time.Time
+	// MaxBodyBytes is how much of a response is read (maxDownloadBytes when 0); a larger one fails the check. With
+	// many checks in flight it is what bounds the agent's memory.
+	MaxBodyBytes int
 }
 
 // NewTransport is the transport a Runner uses: proxy from the environment, an optional extra CA pool, and dial,
 // which is the policy's guarded dialer.
 func NewTransport(dial func(ctx context.Context, network, addr string) (net.Conn, error), roots *x509.CertPool) *http.Transport {
 	t := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dial,
-		TLSClientConfig:       &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
-		TLSHandshakeTimeout:   10 * time.Second,
-		MaxIdleConns:          50,
-		MaxIdleConnsPerHost:   2,
-		IdleConnTimeout:       30 * time.Second,
-		DisableKeepAlives:     false,
-		ResponseHeaderTimeout: 0,
+		Proxy:                  http.ProxyFromEnvironment,
+		DialContext:            dial,
+		TLSClientConfig:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:    10 * time.Second,
+		MaxIdleConns:           50,
+		MaxIdleConnsPerHost:    2,
+		IdleConnTimeout:        30 * time.Second,
+		DisableKeepAlives:      false,
+		ResponseHeaderTimeout:  0,
+		MaxResponseHeaderBytes: maxResponseHeaderBytes,
 	}
 	return t
 }
@@ -389,7 +409,7 @@ func (r *Runner) Run(ctx context.Context, c Check) Outcome {
 	}
 
 	tracer := &tracingTransport{base: r.Transport}
-	maxRedirects := c.MaxRedirects
+	maxRedirects := clampRedirects(c.MaxRedirects)
 	var policyErr error
 	client := &http.Client{
 		Transport: tracer,
@@ -420,10 +440,14 @@ func (r *Runner) Run(ctx context.Context, c Check) Outcome {
 	}
 	defer resp.Body.Close()
 
-	payload, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
+	limit := r.MaxBodyBytes
+	if limit <= 0 {
+		limit = maxDownloadBytes
+	}
+	payload, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	finished := time.Now()
-	if readErr == nil && len(payload) > maxDownloadBytes {
-		readErr = errors.New("Response is larger than 10 MB, stopped reading it.")
+	if readErr == nil && len(payload) > limit {
+		readErr = fmt.Errorf("Response is larger than %d MB, stopped reading it.", limit>>20)
 	}
 
 	out := Outcome{ResponseTimeMs: elapsedMs(started)}
@@ -526,10 +550,22 @@ func flattenHeaders(h http.Header) map[string]string {
 		if count >= maxHeadersReturned {
 			break
 		}
+		// Cookies and credentials a target sets are not for Observe's incident pages.
+		if sensitiveResponseHeader(name) {
+			continue
+		}
 		out[strings.ToLower(name)] = truncateUTF8(strings.Join(values, ", "), MaxHeaderValueBytes)
 		count++
 	}
 	return out
+}
+
+func sensitiveResponseHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "set-cookie", "set-cookie2", "authorization", "proxy-authorization":
+		return true
+	}
+	return false
 }
 
 // truncateUTF8 cuts s to at most n bytes without splitting a character (PHP's mb_strcut).

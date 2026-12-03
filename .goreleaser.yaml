@@ -1,7 +1,8 @@
 # Static binaries plus checksums.txt, published as a GitHub release. install.sh downloads
 # observe-agent_linux_<arch> and checksums.txt from OBSERVE_AGENT_DOWNLOAD_URL (default: this repo's latest release),
-# and install-private-agent.sh downloads observe-private-agent_<os>_<arch> from the same place, so keep these names
-# in step with both. The private agent's container image is published to ghcr.io from the same release.
+# and install-private-agent.sh downloads observe-private-agent_<os>_<arch> from the pinned release the server names
+# (site-monitor.private_agents.latest_version), checking it against the digests Observe serves in the script (copy the
+# lines of this release's checksums.txt into OBSERVE_PRIVATE_AGENT_CHECKSUMS), so keep these names in step with both. The private agent's container image is published to ghcr.io from the same release.
 version: 2
 project_name: observe-agent
 

@@ -5,7 +5,9 @@ package privateagent
 
 import (
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"strings"
@@ -20,7 +22,13 @@ const (
 
 // Config is the agent's configuration, read from the environment (OBSERVE_*, plus the standard proxy variables).
 type Config struct {
-	EnrollToken   string
+	EnrollToken string
+	// EnrollTokenFile is a file holding the enroll token (a Docker or Kubernetes secret), read when
+	// OBSERVE_ENROLL_TOKEN is empty and deleted once the agent has enrolled, if it can be.
+	EnrollTokenFile string
+	// EnvFile is the settings file OBSERVE_ENROLL_TOKEN came from, when the agent can rewrite it: the token line is
+	// removed once the agent has enrolled.
+	EnvFile       string
 	URL           string
 	StateDir      string
 	AllowTargets  string
@@ -35,12 +43,25 @@ func LoadConfig(getenv func(string) string) (Config, []error) {
 	var problems []error
 	cfg := Config{
 		EnrollToken:   strings.TrimSpace(getenv("OBSERVE_ENROLL_TOKEN")),
+		EnvFile:       strings.TrimSpace(getenv("OBSERVE_ENV_FILE")),
 		URL:           strings.TrimRight(strings.TrimSpace(getenv("OBSERVE_URL")), "/"),
 		StateDir:      strings.TrimSpace(getenv("OBSERVE_STATE_DIR")),
 		AllowTargets:  strings.TrimSpace(getenv("OBSERVE_ALLOW_TARGETS")),
 		CAFile:        strings.TrimSpace(getenv("OBSERVE_CA_FILE")),
 		BlockMetadata: true,
 		CaptureBody:   true,
+	}
+	if path := strings.TrimSpace(getenv("OBSERVE_ENROLL_TOKEN_FILE")); path != "" && cfg.EnrollToken == "" {
+		cfg.EnrollTokenFile = path
+		raw, err := os.ReadFile(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			// Already used and deleted, or not mounted: only an agent that has not enrolled needs it.
+		case err != nil:
+			problems = append(problems, fmt.Errorf("OBSERVE_ENROLL_TOKEN_FILE: %w", err))
+		default:
+			cfg.EnrollToken = strings.TrimSpace(string(raw))
+		}
 	}
 	if cfg.URL == "" {
 		cfg.URL = DefaultURL

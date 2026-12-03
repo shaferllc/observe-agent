@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -277,5 +278,95 @@ func TestRunUnresolvableTargetIsAFailureNotARefusal(t *testing.T) {
 	out := newRunner(unresolvable{}).Run(context.Background(), Check{URL: "http://nope.invalid/", ExpectedCodes: "200", MaxRedirects: 5})
 	if out.Up || out.Blocked || out.ErrorMessage != "Could not resolve host: nope.invalid" {
 		t.Fatalf("%+v", out)
+	}
+}
+
+func TestRunnerBodyCapIsConfigurable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("x", 3<<20)))
+	}))
+	defer srv.Close()
+	r := newRunner(nil)
+	r.MaxBodyBytes = 1 << 20
+	out := r.Run(context.Background(), Check{URL: srv.URL, ExpectedCodes: "200", MaxRedirects: 5, TimeoutSeconds: 10})
+	if out.Up || !strings.Contains(out.ErrorMessage, "larger than 1 MB") {
+		t.Fatalf("a 3 MB body past a 1 MB cap: %+v", out)
+	}
+}
+
+func TestMaxRedirectsIsClampedWhateverTheAssignmentAsks(t *testing.T) {
+	if c := decodeCheck(t, `{"monitor_id":"m","url":"http://x","max_redirects":100000}`); c.MaxRedirects != MaxRedirectsLimit {
+		t.Fatalf("max_redirects from an assignment: %d", c.MaxRedirects)
+	}
+	if c := decodeCheck(t, `{"monitor_id":"m","url":"http://x","max_redirects":-4}`); c.MaxRedirects != 0 {
+		t.Fatalf("negative max_redirects: %d", c.MaxRedirects)
+	}
+
+	// A Check built in code is clamped too: a chain of 50 hops stops after 20.
+	var hops atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hops.Add(1)
+		http.Redirect(w, r, srv.URL+"/next", http.StatusFound)
+	}))
+	defer srv.Close()
+	out := newRunner(nil).Run(context.Background(), Check{URL: srv.URL, ExpectedCodes: "200", MaxRedirects: 1000, TimeoutSeconds: 10})
+	if out.Up || !strings.Contains(out.ErrorMessage, "more than 20 redirects") || hops.Load() != MaxRedirectsLimit+1 {
+		t.Fatalf("hops = %d: %+v", hops.Load(), out)
+	}
+}
+
+func TestRunRefusesOversizedResponseHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Junk", strings.Repeat("a", 512<<10))
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	out := newRunner(nil).Run(context.Background(), Check{URL: srv.URL, ExpectedCodes: "200", MaxRedirects: 5, TimeoutSeconds: 10})
+	if out.Up || !strings.Contains(out.ErrorMessage, "exceeded") {
+		t.Fatalf("512 KB of response headers: %+v", out)
+	}
+}
+
+func TestRunGivesUpOnATargetThatDribblesItsBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		for i := 0; i < 60; i++ {
+			if _, err := w.Write([]byte("x")); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}))
+	defer srv.Close()
+	started := time.Now()
+	out := newRunner(nil).Run(context.Background(), Check{URL: srv.URL, ExpectedCodes: "200", MaxRedirects: 5, TimeoutSeconds: 1})
+	if out.Up || time.Since(started) > 5*time.Second || !strings.Contains(out.ErrorMessage, "timed out") {
+		t.Fatalf("after %s: %+v", time.Since(started), out)
+	}
+}
+
+func TestReportedHeadersLeaveOutCookiesAndCredentials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Set-Cookie", "session=secret")
+		w.Header().Add("Set-Cookie", "other=secret")
+		w.Header().Set("Authorization", "Bearer secret")
+		w.Header().Set("X-Request-Id", "abc")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	out := newRunner(nil).Run(context.Background(), Check{URL: srv.URL, ExpectedCodes: "200", MaxRedirects: 5, TimeoutSeconds: 10})
+	if out.Up || out.Headers["x-request-id"] != "abc" {
+		t.Fatalf("%+v", out)
+	}
+	for _, name := range []string{"set-cookie", "authorization"} {
+		if _, found := out.Headers[name]; found {
+			t.Errorf("%s was reported: %v", name, out.Headers)
+		}
 	}
 }

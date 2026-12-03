@@ -1,7 +1,13 @@
 # Used by GoReleaser (see .goreleaser.yaml): the binary is already built for the image's platform.
+# The state directory is made in a throwaway stage because distroless has no shell, then copied in owned by the
+# nonroot user (65532) so a fresh named volume mounted there is writable.
+FROM --platform=$BUILDPLATFORM busybox:1.36 AS state
+RUN mkdir -p /out/state && chmod 0700 /out/state
+
 FROM gcr.io/distroless/static:nonroot
 COPY observe-private-agent /usr/local/bin/observe-private-agent
+COPY --from=state --chown=65532:65532 /out/state /var/lib/observe-private-agent
 ENV OBSERVE_STATE_DIR=/var/lib/observe-private-agent
 VOLUME /var/lib/observe-private-agent
-USER nonroot:nonroot
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/observe-private-agent"]

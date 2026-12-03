@@ -2,10 +2,10 @@ package privateagent
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -26,6 +26,9 @@ const (
 	MaxBodyBytes = 900_000
 	// MaxBuffered bounds memory when Observe stays away: the oldest results go first.
 	MaxBuffered = 200_000
+	// MaxBufferedBytes bounds it by size as well: a result with headers and a body snippet is a few KB, so a count
+	// alone could hold gigabytes.
+	MaxBufferedBytes = 64 << 20
 
 	planBackoff = 15 * time.Minute
 )
@@ -49,6 +52,11 @@ type Sender struct {
 	replaying  bool
 	lastSpool  time.Time
 	spoolDirty bool
+	// persisted is how many of the oldest buffered results are already in the spool file, and spoolLines how many
+	// lines the file has (it also still holds results sent since): a save appends what is new instead of
+	// rewriting everything, and compacts once the file is mostly results that have been sent.
+	persisted  int
+	spoolLines int
 	failing    bool
 	maxBatch   int // 0 = BatchSize; halved when Observe answers 413
 	wake       chan struct{}
@@ -74,13 +82,41 @@ func (s *Sender) init() {
 	if s.buf.Max == 0 {
 		s.buf.Max = MaxBuffered
 	}
+	if s.buf.MaxBytes == 0 {
+		s.buf.MaxBytes = MaxBufferedBytes
+		s.buf.Size = resultWeight
+	}
+}
+
+// resultWeight is roughly what a result costs in memory: its text plus a fixed overhead for the struct and maps.
+func resultWeight(r Result) int {
+	n := 512 + len(r.ID) + len(r.MonitorID) + len(r.Type) + len(r.CheckedAt)
+	for _, text := range []*string{r.ErrorMessage, r.FailureReason, r.ResponseBodySnippet} {
+		if text != nil {
+			n += len(*text)
+		}
+	}
+	for name, value := range r.ResponseHeaders {
+		n += len(name) + len(value) + 64
+	}
+	return n
+}
+
+// dropped records that n results left the front of the buffer, some of which may be in the spool file.
+func (s *Sender) dropped(n int) {
+	if n > s.persisted {
+		n = s.persisted
+	}
+	s.persisted -= n
 }
 
 // Enqueue adds a result to the next batch.
 func (s *Sender) Enqueue(r Result) {
 	s.mu.Lock()
 	s.init()
+	before := s.buf.Len()
 	s.buf.Push(r)
+	s.dropped(before + 1 - s.buf.Len()) // the oldest results fall out when the buffer is full
 	full := s.buf.Len() >= BatchSize
 	s.mu.Unlock()
 	if full {
@@ -119,17 +155,23 @@ func (s *Sender) LoadSpool() (int, error) {
 	loaded := 0
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	lines := 0
 	for scanner.Scan() {
+		lines++
 		var r Result
 		if json.Unmarshal(scanner.Bytes(), &r) != nil || r.ID == "" || tooOld(r, oldest) {
 			continue
 		}
+		before := s.buf.Len()
 		s.buf.Push(r)
+		s.dropped(before + 1 - s.buf.Len())
+		s.persisted++
 		loaded++
 	}
+	s.spoolLines = lines
+	s.spoolDirty = lines > 0
 	if loaded > 0 {
 		s.replaying = true
-		s.spoolDirty = true
 	}
 	return loaded, scanner.Err()
 }
@@ -146,29 +188,95 @@ func (s *Sender) SaveSpool() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The final save (at shutdown) leaves exactly the unsent results, so a restart does not replay sent ones.
+	if n := s.buf.Len(); n > 0 && s.spoolLines != n {
+		s.lastSpool = s.now()
+		return s.rewriteSpool(s.buf.Items())
+	}
 	return s.saveSpoolLocked()
 }
 
+// saveSpoolLocked brings the spool file up to date with the buffer. It appends the results the file does not have
+// yet, and rewrites the file (streaming, never holding it in memory) only when most of its lines are results that
+// have been sent since.
 func (s *Sender) saveSpoolLocked() error {
 	s.lastSpool = s.now()
 	if s.buf.Len() == 0 {
-		s.spoolDirty = false
+		s.spoolDirty, s.persisted, s.spoolLines = false, 0, 0
 		if err := os.Remove(s.SpoolPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	var out bytes.Buffer
-	enc := json.NewEncoder(&out)
-	for _, r := range s.buf.Items() {
+	items := s.buf.Items()
+	if s.spoolLines > 2*len(items)+1000 || s.persisted > len(items) {
+		return s.rewriteSpool(items)
+	}
+	fresh := items[s.persisted:]
+	if len(fresh) == 0 {
+		return nil
+	}
+	f, err := os.OpenFile(s.SpoolPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	out := bufio.NewWriterSize(f, 64<<10)
+	// A crash in the middle of an append leaves a line without its newline: start on a fresh line.
+	if info, err := f.Stat(); err == nil && info.Size() > 0 && !endsWithNewline(s.SpoolPath) {
+		_ = out.WriteByte('\n')
+	}
+	enc := json.NewEncoder(out)
+	for _, r := range fresh {
 		if err := enc.Encode(r); err != nil {
 			return err
 		}
 	}
-	if err := writeFileAtomic(s.SpoolPath, out.Bytes(), 0o600); err != nil {
+	if err := out.Flush(); err != nil {
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	s.spoolLines += len(fresh)
+	s.persisted = len(items)
 	s.spoolDirty = true
+	return nil
+}
+
+func endsWithNewline(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return true
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, info.Size()-1); err != nil {
+		return true
+	}
+	return last[0] == '\n'
+}
+
+// rewriteSpool replaces the file with exactly the buffered results, written through a temporary file one result at a
+// time.
+func (s *Sender) rewriteSpool(items []Result) error {
+	err := writeFileStream(s.SpoolPath, 0o600, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		for _, r := range items {
+			if err := enc.Encode(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.spoolLines, s.persisted, s.spoolDirty = len(items), len(items), true
 	return nil
 }
 
@@ -217,6 +325,7 @@ func (s *Sender) nextBatch() (batch []Result, spooled, ok bool) {
 	oldest := now.Add(-MaxBufferAge)
 	for s.buf.Len() > 0 && tooOld(s.buf.Items()[0], oldest) {
 		s.buf.Drop(1)
+		s.dropped(1)
 	}
 	if s.buf.Len() == 0 || s.throttle.Blocked(now) {
 		return nil, false, false
@@ -247,6 +356,7 @@ func (s *Sender) settle(sent int, err error) bool {
 	now := s.now()
 	if err == nil {
 		s.buf.Drop(sent)
+		s.dropped(sent)
 		if s.maxBatch > 0 {
 			if s.maxBatch *= 2; s.maxBatch >= BatchSize {
 				s.maxBatch = 0
@@ -308,6 +418,7 @@ func (s *Sender) settle(sent int, err error) bool {
 	}
 	if drop {
 		s.buf.Drop(sent)
+		s.dropped(sent)
 		s.logf("Observe refused a batch of %d results and it was dropped: %s", sent, reason)
 		return true
 	}

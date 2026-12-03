@@ -284,3 +284,19 @@ func TestPlanLimitKeepsCheckingAndBuffering(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRetryAfterFromObserveIsClampedToAnHour(t *testing.T) {
+	f := newFakeObserve(t)
+	f.set(func() {
+		f.assignStatus, f.errorCode, f.retryAfter = http.StatusTooManyRequests, "rate_limited", "86400000"
+	})
+	key, _ := State{Dir: t.TempDir()}.LoadOrCreateKey()
+	f.set(func() { f.publicKey = key.Public().(ed25519.PublicKey) })
+	client := &Client{Base: f.server.URL + APIPath, HTTP: http.DefaultClient}
+	client.SetIdentity(key, f.credential)
+	_, err := client.Assignments(context.Background(), "")
+	var api *APIError
+	if !errors.As(err, &api) || api.RetryAfter != time.Hour {
+		t.Fatalf("got %v (%+v)", err, api)
+	}
+}

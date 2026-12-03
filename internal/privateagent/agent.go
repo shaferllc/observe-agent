@@ -26,7 +26,7 @@ const (
 	minPoll           = 5 * time.Second
 	maxPoll           = 5 * time.Minute
 	failedPollRetry   = 30 * time.Second
-	defaultConcurrent = 20
+	defaultConcurrent = 8
 	defaultRotateAge  = 30 * 24 * time.Hour
 	defaultTick       = 500 * time.Millisecond
 	signatureRetry    = 5 * time.Minute
@@ -186,6 +186,9 @@ func (a *Agent) enroll(ctx context.Context, key []byte) (*Credential, error) {
 		Version:     a.Version,
 	}
 	wait := 5 * time.Second
+	// lostAnswer is set when an attempt may have reached Observe without its answer reaching us: if the token then
+	// turns out to be spent, it was probably spent by that attempt.
+	lostAnswer := false
 	for {
 		resp, err := a.Client.Enroll(ctx, req)
 		if err == nil {
@@ -193,6 +196,7 @@ func (a *Agent) enroll(ctx context.Context, key []byte) (*Credential, error) {
 			if err := a.State.SaveCredential(cred); err != nil {
 				return nil, fmt.Errorf("enrolled, but could not save the credential (the enroll token is now spent): %w", err)
 			}
+			a.scrubEnrollToken()
 			if resp.PollSeconds > 0 {
 				a.setPollInterval(time.Duration(resp.PollSeconds) * time.Second)
 			}
@@ -208,9 +212,17 @@ func (a *Agent) enroll(ctx context.Context, key []byte) (*Credential, error) {
 			case api.Status == http.StatusForbidden:
 				wait = a.planBackoff()
 				a.logf("Observe refused to enroll this agent (%s): %v", api.Code, err)
+			case api.Status >= 500:
+				lostAnswer = true
 			default:
-				return nil, fmt.Errorf("%s: %w", enrollRefusal(api), err)
+				refusal := enrollRefusal(api)
+				if lostAnswer && api.Code == "token_used" {
+					refusal += ". If an earlier attempt of this run was answered but the answer was lost, Observe enrolled the agent without us getting the credential: use Reset enrollment in Observe and start again with the new token"
+				}
+				return nil, fmt.Errorf("%s: %w", refusal, err)
 			}
+		} else {
+			lostAnswer = true // a network error: the request may have been processed
 		}
 		a.logf("could not enroll, retrying in %s: %v", wait.Round(time.Second), err)
 		if !sleep(ctx, wait) {
@@ -218,6 +230,23 @@ func (a *Agent) enroll(ctx context.Context, key []byte) (*Credential, error) {
 		}
 		if wait < 5*time.Minute {
 			wait *= 2
+		}
+	}
+}
+
+// scrubEnrollToken removes the spent enroll token from where the agent was given it, as far as it can: the settings
+// file it came from (OBSERVE_ENV_FILE) and the token file (OBSERVE_ENROLL_TOKEN_FILE). It never logs the token. The
+// installer removes it from the service settings as well; the process environment of a container cannot be changed.
+func (a *Agent) scrubEnrollToken() {
+	a.Cfg.EnrollToken = ""
+	if a.Cfg.EnvFile != "" {
+		if err := removeEnvSetting(a.Cfg.EnvFile, "OBSERVE_ENROLL_TOKEN"); err != nil {
+			a.logf("enrolled; could not remove the spent enroll token from %s (delete that line): %v", a.Cfg.EnvFile, err)
+		}
+	}
+	if a.Cfg.EnrollTokenFile != "" {
+		if err := os.Remove(a.Cfg.EnrollTokenFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			a.logf("enrolled; could not delete the spent enroll token file %s (delete it): %v", a.Cfg.EnrollTokenFile, err)
 		}
 	}
 }
@@ -601,6 +630,15 @@ func (r *checkRunner) loop(ctx context.Context) {
 // from this same place, so a blip does not become an incident; the later verdict is the one reported.
 func (a *Agent) runCheck(ctx context.Context, check httpcheck.Check) {
 	checkedAt := a.now()
+	// A check the agent cannot run (a bug, a hostile response) must not take the agent down with it: report it as
+	// failed, so it is seen, and carry on.
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			a.logf("check %s crashed and was reported as failed: %v", check.MonitorID, recovered)
+			message := "The agent could not run this check (internal error)"
+			a.Sender.Enqueue(NewResult(check, httpcheck.Outcome{ErrorMessage: message, FailureReason: "error"}, checkedAt))
+		}
+	}()
 	out := a.Runner.Run(ctx, check)
 	if ctx.Err() != nil {
 		return

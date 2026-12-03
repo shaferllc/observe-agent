@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -349,5 +351,129 @@ func TestCheckConfigReportsWhatIsWrong(t *testing.T) {
 	out.Reset()
 	if err := CheckConfig(context.Background(), cfg, api, &out); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
+	}
+}
+
+// lockedBuffer is a log destination the agent's goroutines can write to while the test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestEnrollTokenIsGoneFromDiskAndLogsOnceEnrolled(t *testing.T) {
+	f := newFakeObserve(t)
+	dir := t.TempDir()
+	envFile := filepath.Join(t.TempDir(), "agent.env")
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(envFile, []byte("OBSERVE_ENROLL_TOKEN=obe_enroll_good\nOBSERVE_URL="+f.server.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenFile, []byte("obe_enroll_good\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, problems := LoadConfig(func(name string) string {
+		return map[string]string{
+			"OBSERVE_URL": f.server.URL, "OBSERVE_STATE_DIR": dir, "OBSERVE_ENV_FILE": envFile, "OBSERVE_ENROLL_TOKEN_FILE": tokenFile,
+		}[name]
+	})
+	if len(problems) > 0 {
+		t.Fatal(problems)
+	}
+	if cfg.EnrollToken != "obe_enroll_good" {
+		t.Fatalf("the token file was not read: %q", cfg.EnrollToken)
+	}
+	cfg.EnrollToken = "obe_enroll_good"
+	logs := &lockedBuffer{}
+	a, err := New(cfg, "9.9.9", log.New(logs, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Sched.StartupSpread = 0
+	a.PollEvery = 30 * time.Millisecond
+	stop := runAgent(t, a)
+	waitFor(t, "enrollment", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.assignCalls >= 1 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(tokenFile); !os.IsNotExist(err) {
+		t.Fatalf("the token file must be deleted once enrolled: %v", err)
+	}
+	if left, _ := os.ReadFile(envFile); strings.Contains(string(left), "obe_enroll_") || !strings.Contains(string(left), "OBSERVE_URL=") {
+		t.Fatalf("env file after enrolling: %q", left)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		data, _ := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if strings.Contains(string(data), "obe_enroll_") {
+			t.Fatalf("%s holds the enroll token", entry.Name())
+		}
+	}
+	if strings.Contains(logs.String(), "obe_enroll_") || strings.Contains(logs.String(), "oba_first") {
+		t.Fatalf("a secret reached the logs:\n%s", logs.String())
+	}
+}
+
+func TestSpentTokenAfterALostAnswerHintsAtResettingEnrollment(t *testing.T) {
+	f := newFakeObserve(t)
+	f.set(func() { f.enrollStatus, f.errorCode = http.StatusBadGateway, "bad_gateway" })
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	done := make(chan error, 1)
+	go func() { done <- a.Run(context.Background()) }()
+	waitFor(t, "an attempt", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.signedPaths) >= 1 })
+	f.set(func() { f.enrollStatus, f.errorCode = http.StatusGone, "token_used" })
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "Reset enrollment") || !strings.Contains(err.Error(), "lost") {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("agent kept retrying")
+	}
+}
+
+func TestACheckThatPanicsIsReportedAsFailedAndTheAgentCarriesOn(t *testing.T) {
+	site := target(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	f := newFakeObserve(t)
+	f.set(func() { f.assignments["checks"] = []any{checkFor(site.URL, nil)} })
+	logs := &lockedBuffer{}
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	a.Log = log.New(logs, "", 0)
+	a.Runner = nil // any use of the runner panics
+	stop := runAgent(t, a)
+	waitFor(t, "a failed result", func() bool { return len(f.received()) >= 1 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	got := f.received()[0]
+	if got.Up || got.MonitorID != "mon-1" || got.ErrorMessage == nil || !strings.Contains(logs.String(), "crashed") {
+		t.Fatalf("%+v\n%s", got, logs.String())
+	}
+}
+
+func TestAnAssignmentAnswerOverTheReadCapIsAClearError(t *testing.T) {
+	f := newFakeObserve(t)
+	padding := strings.Repeat("x", maxResponseBytes+10)
+	f.set(func() { f.assignments["note"] = padding })
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	logs := &lockedBuffer{}
+	a.Log = log.New(logs, "", 0)
+	stop := runAgent(t, a)
+	waitFor(t, "the error in the log", func() bool { return strings.Contains(logs.String(), "larger than") })
+	_ = stop()
+	if !strings.Contains(logs.String(), "too many checks") {
+		t.Fatalf("the log should say what to do:\n%.500s", logs.String())
 	}
 }

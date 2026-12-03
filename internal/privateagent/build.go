@@ -13,6 +13,10 @@ import (
 	"github.com/shaferllc/observe-agent/internal/transport"
 )
 
+// MaxCheckBodyBytes is how much of a target's response the agent reads. Observe's own checks read 10 MB; here several
+// checks run at once on a customer's machine, so the cap is lower and a larger response fails the check.
+const MaxCheckBodyBytes = 5 << 20
+
 // ProductName is the agent's name in User-Agent headers and logs.
 const ProductName = "observe-private-agent"
 
@@ -68,6 +72,8 @@ func New(cfg Config, version string, logger *log.Logger) (*Agent, error) {
 			Policy:      pol,
 			CaptureBody: cfg.CaptureBody,
 			UserAgent:   httpcheck.DefaultUserAgent,
+			// With defaultConcurrent checks in flight at once this keeps the agent's peak memory in the tens of MB.
+			MaxBodyBytes: MaxCheckBodyBytes,
 		},
 		Sched:  NewScheduler(),
 		Sender: &Sender{},

@@ -1,6 +1,7 @@
 package privateagent
 
 import (
+	"bufio"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -8,9 +9,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -34,10 +37,15 @@ type State struct{ Dir string }
 
 func (s State) path(name string) string { return filepath.Join(s.Dir, name) }
 
-// Prepare creates the directory (0700) and checks that it can be written.
+// Prepare creates the directory (0700), tightens an existing one that others can read (it holds the key and the
+// credential) and checks that it can be written.
 func (s State) Prepare() error {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return fmt.Errorf("state directory %s: %w", s.Dir, err)
+	}
+	if info, err := os.Stat(s.Dir); err == nil && info.IsDir() && info.Mode().Perm()&0o077 != 0 {
+		// Best effort: a directory owned by somebody else (a bind mount) cannot be changed from here.
+		_ = os.Chmod(s.Dir, 0o700)
 	}
 	probe, err := os.CreateTemp(s.Dir, ".write-test-*")
 	if err != nil {
@@ -120,6 +128,15 @@ func (s State) tighten(name string) {
 // writeFileAtomic writes data to path through a temporary file in the same directory, so a crash leaves either the
 // old file or the new one, never half of it.
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	return writeFileStream(path, mode, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// writeFileStream is writeFileAtomic for content produced piece by piece: fill writes it to a temporary file in the
+// same directory, which is synced and renamed over path.
+func writeFileStream(path string, mode os.FileMode, fill func(io.Writer) error) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
 	if err != nil {
@@ -131,7 +148,12 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		cleanup()
 		return err
 	}
-	if _, err := tmp.Write(data); err != nil {
+	out := bufio.NewWriterSize(tmp, 64<<10)
+	if err := fill(out); err != nil {
+		cleanup()
+		return err
+	}
+	if err := out.Flush(); err != nil {
 		cleanup()
 		return err
 	}
@@ -152,4 +174,31 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		d.Close()
 	}
 	return nil
+}
+
+// removeEnvSetting deletes the NAME=value lines of name from an env file (the settings file the agent was started
+// with), keeping its mode and everything else in it. A file without the setting is left alone.
+func removeEnvSetting(path, name string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var kept []string
+	removed := false
+	for _, line := range strings.SplitAfter(string(data), "\n") {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
+		if strings.HasPrefix(trimmed, name+"=") {
+			removed = true
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if !removed {
+		return nil
+	}
+	return writeFileAtomic(path, []byte(strings.Join(kept, "")), info.Mode().Perm())
 }
