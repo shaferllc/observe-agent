@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -36,7 +37,7 @@ func mustParse(t *testing.T, allow string, block bool, dns map[string][]string) 
 }
 
 func TestEmptyPolicyAllowsEverythingButMetadata(t *testing.T) {
-	p := mustParse(t, "", true, map[string][]string{"api.internal": {"10.0.0.5"}, "sneaky.example": {"169.254.169.254"}})
+	p := mustParse(t, "", true, map[string][]string{"api.internal": {"10.0.0.5"}, "example.com": {"93.184.216.34"}, "sneaky.example": {"169.254.169.254"}})
 	ctx := context.Background()
 	for _, host := range []string{"10.1.2.3", "api.internal", "example.com", "[::1]", "8.8.8.8"} {
 		if err := p.CheckHost(ctx, host); err != nil {
@@ -86,10 +87,70 @@ func TestAllowlistByCIDRAndGlob(t *testing.T) {
 			t.Errorf("%s should be allowed: %v", host, err)
 		}
 	}
-	for _, host := range []string{"192.168.1.6", "11.0.0.1", "rogue.internal", "example.com", "unresolvable.internal"} {
+	for _, host := range []string{"192.168.1.6", "11.0.0.1", "rogue.internal"} {
 		if err := p.CheckHost(ctx, host); err == nil || !strings.Contains(err.Error(), "OBSERVE_ALLOW_TARGETS") {
 			t.Errorf("%s should be outside the allowlist, got %v", host, err)
 		}
+	}
+	// A name that cannot be resolved cannot be checked, so it fails closed instead of being handed to a proxy.
+	for _, host := range []string{"example.com", "unresolvable.internal"} {
+		var resolveErr *ResolveError
+		if err := p.CheckHost(ctx, host); !errors.As(err, &resolveErr) {
+			t.Errorf("%s should fail closed as unresolvable, got %v", host, err)
+		}
+	}
+}
+
+func TestGlobStarStaysWithinOneLabel(t *testing.T) {
+	p := mustParse(t, "*.corp.example.com db-* *.*.lab.example.com", true, map[string][]string{
+		"api.corp.example.com":          {"10.0.0.1"},
+		"a.b.corp.example.com":          {"10.0.0.2"},
+		"api.corp.example.com.evil.net": {"203.0.113.1"},
+		"db-1":                          {"10.0.0.3"},
+		"db-1.evil.net":                 {"203.0.113.2"},
+		"x.y.lab.example.com":           {"10.0.0.4"},
+		"corp.example.com":              {"10.0.0.5"},
+	})
+	ctx := context.Background()
+	for _, host := range []string{"api.corp.example.com", "db-1", "x.y.lab.example.com"} {
+		if err := p.CheckHost(ctx, host); err != nil {
+			t.Errorf("%s should be allowed: %v", host, err)
+		}
+	}
+	for _, host := range []string{"a.b.corp.example.com", "api.corp.example.com.evil.net", "db-1.evil.net", "corp.example.com"} {
+		if err := p.CheckHost(ctx, host); err == nil {
+			t.Errorf("%s must not match a single-label glob", host)
+		}
+	}
+}
+
+func TestWholeLinkLocalRangeAndEmbeddedFormsAreMetadata(t *testing.T) {
+	p := mustParse(t, "", true, nil)
+	ctx := context.Background()
+	for _, host := range []string{
+		"169.254.170.2", "169.254.0.1", "[fe80::1]", "100.100.100.200", "192.0.0.192", "168.63.129.16",
+		"[64:ff9b::a9fe:a9fe]", "[2002:a9fe:a9fe::1]", "[fd00:ec2::254]", "instance-data", "metadata.goog",
+	} {
+		if err := p.CheckHost(ctx, host); err == nil || !strings.Contains(err.Error(), "metadata") {
+			t.Errorf("%s should be blocked as metadata, got %v", host, err)
+		}
+	}
+	for _, host := range []string{"169.253.1.1", "10.0.0.1", "[2001:db8::1]", "100.100.100.201"} {
+		if err := p.CheckHost(ctx, host); err != nil {
+			t.Errorf("%s is not metadata: %v", host, err)
+		}
+	}
+	explicit := mustParse(t, "169.254.170.2", true, nil)
+	if err := explicit.CheckHost(ctx, "169.254.170.2"); err != nil {
+		t.Errorf("an address listed explicitly is allowed: %v", err)
+	}
+}
+
+func TestUnresolvableNameFailsClosedEvenWithoutAnAllowlist(t *testing.T) {
+	p := mustParse(t, "", true, nil)
+	var resolveErr *ResolveError
+	if err := p.CheckHost(context.Background(), "nope.invalid"); !errors.As(err, &resolveErr) || resolveErr.Host != "nope.invalid" {
+		t.Fatalf("got %v", err)
 	}
 }
 

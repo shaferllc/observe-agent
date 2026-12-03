@@ -1,0 +1,292 @@
+package privateagent
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/shaferllc/observe-agent/internal/transport"
+)
+
+const (
+	// BatchSize is the most results one post carries.
+	BatchSize = 500
+	// FlushEvery is how long a result waits for company before it is posted.
+	FlushEvery = 10 * time.Second
+	// MaxBufferAge is how long unsent results are kept: a day, like the metrics agent. Observe refuses older ones.
+	MaxBufferAge = 24 * time.Hour
+	// MaxBuffered bounds memory when Observe stays away: the oldest results go first.
+	MaxBuffered = 200_000
+
+	planBackoff = 15 * time.Minute
+)
+
+// Sender batches results, posts them signed and keeps what could not be posted: in memory, and on disk in the
+// state directory so a restart does not lose a day of history.
+type Sender struct {
+	Client    *Client
+	Info      AgentInfo
+	Log       *log.Logger
+	SpoolPath string
+	Now       func() time.Time
+	// Interval is how often the buffer is flushed (FlushEvery unless a test shortens it).
+	Interval time.Duration
+
+	mu         sync.Mutex
+	buf        transport.Buffer[Result]
+	throttle   transport.Throttle
+	replaying  bool
+	lastSpool  time.Time
+	spoolDirty bool
+	failing    bool
+	wake       chan struct{}
+}
+
+func (s *Sender) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Sender) logf(format string, args ...any) {
+	if s.Log != nil {
+		s.Log.Printf(format, args...)
+	}
+}
+
+func (s *Sender) init() {
+	if s.wake == nil {
+		s.wake = make(chan struct{}, 1)
+	}
+	if s.buf.Max == 0 {
+		s.buf.Max = MaxBuffered
+	}
+}
+
+// Enqueue adds a result to the next batch.
+func (s *Sender) Enqueue(r Result) {
+	s.mu.Lock()
+	s.init()
+	s.buf.Push(r)
+	full := s.buf.Len() >= BatchSize
+	s.mu.Unlock()
+	if full {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Pending is the number of results waiting to be posted.
+func (s *Sender) Pending() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Len()
+}
+
+// LoadSpool reads back results a previous run could not post and marks the next posts as replays.
+func (s *Sender) LoadSpool() (int, error) {
+	if s.SpoolPath == "" {
+		return 0, nil
+	}
+	f, err := os.Open(s.SpoolPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.init()
+	oldest := s.now().Add(-MaxBufferAge)
+	loaded := 0
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	for scanner.Scan() {
+		var r Result
+		if json.Unmarshal(scanner.Bytes(), &r) != nil || r.ID == "" || tooOld(r, oldest) {
+			continue
+		}
+		s.buf.Push(r)
+		loaded++
+	}
+	if loaded > 0 {
+		s.replaying = true
+		s.spoolDirty = true
+	}
+	return loaded, scanner.Err()
+}
+
+func tooOld(r Result, oldest time.Time) bool {
+	at, err := time.Parse(time.RFC3339, r.CheckedAt)
+	return err == nil && at.Before(oldest)
+}
+
+// SaveSpool writes the unsent results to disk, or removes the file when there are none.
+func (s *Sender) SaveSpool() error {
+	if s.SpoolPath == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveSpoolLocked()
+}
+
+func (s *Sender) saveSpoolLocked() error {
+	s.lastSpool = s.now()
+	if s.buf.Len() == 0 {
+		s.spoolDirty = false
+		if err := os.Remove(s.SpoolPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	for _, r := range s.buf.Items() {
+		if err := enc.Encode(r); err != nil {
+			return err
+		}
+	}
+	if err := writeFileAtomic(s.SpoolPath, out.Bytes(), 0o600); err != nil {
+		return err
+	}
+	s.spoolDirty = true
+	return nil
+}
+
+// Run flushes on a timer (and when a batch fills) until ctx ends.
+func (s *Sender) Run(ctx context.Context) {
+	s.mu.Lock()
+	s.init()
+	s.mu.Unlock()
+	interval := s.Interval
+	if interval <= 0 {
+		interval = FlushEvery
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.wake:
+		}
+		s.Flush(ctx)
+	}
+}
+
+// Flush posts everything pending, a batch at a time, until the buffer is empty or Observe pushes back. It is what
+// replays a backlog after an outage.
+func (s *Sender) Flush(ctx context.Context) {
+	for ctx.Err() == nil {
+		batch, spooled, ok := s.nextBatch()
+		if !ok {
+			return
+		}
+		_, err := s.Client.PostResults(ctx, ResultsRequest{Agent: s.Info, Spooled: spooled, Results: batch})
+		if !s.settle(len(batch), err) {
+			return
+		}
+	}
+}
+
+// nextBatch is the oldest pending results, unless nothing is pending or Observe asked us to wait.
+func (s *Sender) nextBatch() (batch []Result, spooled, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	oldest := now.Add(-MaxBufferAge)
+	for s.buf.Len() > 0 && tooOld(s.buf.Items()[0], oldest) {
+		s.buf.Drop(1)
+	}
+	if s.buf.Len() == 0 || s.throttle.Blocked(now) {
+		return nil, false, false
+	}
+	n := s.buf.Len()
+	if n > BatchSize {
+		n = BatchSize
+	}
+	return append([]Result(nil), s.buf.Items()[:n]...), s.replaying, true
+}
+
+// settle records how a post went and reports whether to carry on with the next batch.
+func (s *Sender) settle(sent int, err error) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if err == nil {
+		s.buf.Drop(sent)
+		if s.failing {
+			s.failing = false
+			s.logf("results are reaching Observe again (%d still to send)", s.buf.Len())
+		}
+		if s.buf.Len() == 0 {
+			s.replaying = false
+			if s.spoolDirty {
+				_ = s.saveSpoolLocked()
+			}
+		}
+		return true
+	}
+
+	var api *APIError
+	hold := 30 * time.Second
+	drop := false
+	reason := err.Error()
+	if errors.As(err, &api) {
+		switch {
+		case api.Status == http.StatusTooManyRequests || api.Status == http.StatusServiceUnavailable:
+			hold = orDefault(api.RetryAfter, transport.DefaultRetryAfter)
+		case api.Status == http.StatusUnauthorized:
+			// A bad or stale signature is a 401 too; whether the credential itself is dead is the poll's call.
+			hold = 60 * time.Second
+			reason += " (the signature was refused: is this machine's clock right? A revoked agent finds out at the next poll)"
+		case api.Status == http.StatusForbidden:
+			hold = planBackoff
+		case api.Status == http.StatusBadRequest || api.Status == http.StatusRequestEntityTooLarge || api.Status == http.StatusUnprocessableEntity:
+			drop = true
+		case api.Status >= 500:
+			hold = orDefault(api.RetryAfter, 30*time.Second)
+		default:
+			hold = 5 * time.Minute // a 404 while Observe deploys, for one
+		}
+	}
+	if drop {
+		s.buf.Drop(sent)
+		s.logf("Observe refused a batch of %d results and it was dropped: %s", sent, reason)
+		return true
+	}
+	s.throttle.Hold(now, hold)
+	s.replaying = true
+	if !s.failing {
+		s.failing = true
+		s.logf("could not post results, keeping %d and retrying: %s", s.buf.Len(), reason)
+	}
+	if s.SpoolPath != "" && (s.lastSpool.IsZero() || now.Sub(s.lastSpool) >= 30*time.Second) {
+		if err := s.saveSpoolLocked(); err != nil {
+			s.logf("could not write the result spool: %v", err)
+		}
+	}
+	return false
+}
+
+func orDefault(d, fallback time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return fallback
+}

@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/shaferllc/observe-agent/internal/policy"
 )
 
 const (
@@ -40,7 +42,9 @@ const (
 // ProbeController::SITE_FIELDS; both those column names (uptime_expected_codes) and the short names (expected_codes)
 // are accepted.
 type Check struct {
-	MonitorID        string
+	MonitorID string
+	// Type is the check type: "http" (also when the assignment does not say). Other types are not run yet.
+	Type             string
 	IntervalSeconds  int
 	TimeoutSeconds   int
 	URL              string
@@ -57,6 +61,7 @@ type Check struct {
 // field names the assignment may use for each setting, first match wins.
 var checkFieldAliases = map[string][]string{
 	"monitor_id":       {"monitor_id", "id", "site_id"},
+	"type":             {"type", "uptime_target_type"},
 	"interval":         {"interval_s", "interval_seconds"},
 	"timeout":          {"timeout_s", "uptime_timeout_seconds", "timeout_seconds"},
 	"url":              {"url"},
@@ -109,6 +114,7 @@ func (c *Check) UnmarshalJSON(data []byte) error {
 
 	*c = Check{
 		MonitorID:       text("monitor_id"),
+		Type:            strings.ToLower(text("type")),
 		IntervalSeconds: number("interval", 0),
 		TimeoutSeconds:  number("timeout", 0),
 		URL:             text("url"),
@@ -116,6 +122,9 @@ func (c *Check) UnmarshalJSON(data []byte) error {
 		ExpectedCodes:   expectedCodesText(raw, get),
 		MaxRedirects:    number("max_redirects", 5),
 		UserAgent:       text("user_agent"),
+	}
+	if c.Type == "" {
+		c.Type = "http"
 	}
 	c.Assertions.CheckString = text("check_string")
 	c.Assertions.AbsentString = text("absent_string")
@@ -357,7 +366,7 @@ func (r *Runner) Run(ctx context.Context, c Check) Outcome {
 	}
 	if r.Policy != nil {
 		if err := r.Policy.CheckHost(ctx, parsed.Hostname()); err != nil {
-			return fail("Refused by the agent: "+err.Error(), true)
+			return fail(policyMessage(err), !isResolveError(err))
 		}
 	}
 
@@ -394,7 +403,7 @@ func (r *Runner) Run(ctx context.Context, c Check) Outcome {
 			if r.Policy != nil {
 				if err := r.Policy.CheckHost(next.Context(), next.URL.Hostname()); err != nil {
 					policyErr = err
-					return fmt.Errorf("Refused by the agent: %w", err)
+					return errors.New(policyMessage(err))
 				}
 			}
 			return nil
@@ -405,7 +414,7 @@ func (r *Runner) Run(ctx context.Context, c Check) Outcome {
 	resp, err := client.Do(req)
 	if err != nil {
 		msg := describeError(err, timeout)
-		out := fail(msg, policyErr != nil || isPolicyRefusal(err))
+		out := fail(msg, policyErr != nil && !isResolveError(policyErr))
 		out.ResponseTimeMs = elapsedMs(started)
 		return out
 	}
@@ -469,10 +478,17 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func isPolicyRefusal(err error) bool {
-	return strings.Contains(err.Error(), "Refused by the agent") ||
-		strings.Contains(err.Error(), "OBSERVE_ALLOW_TARGETS") ||
-		strings.Contains(err.Error(), "cloud metadata")
+func isResolveError(err error) bool {
+	var resolveErr *policy.ResolveError
+	return errors.As(err, &resolveErr)
+}
+
+// policyMessage is what a failed policy check reads as on the incident: a refusal says the agent refused it.
+func policyMessage(err error) string {
+	if isResolveError(err) {
+		return err.Error()
+	}
+	return "Refused by the agent: " + err.Error()
 }
 
 // describeError turns a client error into the short message a person reads on an incident.

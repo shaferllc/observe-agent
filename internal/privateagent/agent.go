@@ -1,0 +1,524 @@
+package privateagent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"math/rand"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/shaferllc/observe-agent/internal/httpcheck"
+	"github.com/shaferllc/observe-agent/internal/transport"
+)
+
+// ErrRevoked means Observe no longer accepts this agent's credential: it was revoked or deleted. The agent stops
+// and exits non-zero rather than retrying forever.
+var ErrRevoked = errors.New("Observe no longer accepts this agent's credential (revoked or deleted): stopping")
+
+const (
+	defaultPoll       = 30 * time.Second
+	minPoll           = 5 * time.Second
+	maxPoll           = 5 * time.Minute
+	failedPollRetry   = 30 * time.Second
+	defaultConcurrent = 20
+	defaultRotateAge  = 30 * 24 * time.Hour
+	defaultTick       = 500 * time.Millisecond
+	finalFlushTimeout = 5 * time.Second
+)
+
+// Agent is a private agent: it enrolls, polls Observe for its assignments, runs them on a local schedule and posts
+// the results. Only outbound HTTPS connections are made.
+type Agent struct {
+	Cfg     Config
+	State   State
+	Client  *Client
+	Runner  *httpcheck.Runner
+	Sched   *Scheduler
+	Sender  *Sender
+	Log     *log.Logger
+	Version string
+	Now     func() time.Time
+
+	// Tunables, left zero in production.
+	Concurrency int
+	PlanBackoff time.Duration
+	RotateEvery time.Duration
+	TickEvery   time.Duration
+	// PollEvery overrides the interval Observe asks for.
+	PollEvery time.Duration
+
+	mu            sync.Mutex
+	cred          *Credential
+	etag          string
+	pollInterval  time.Duration
+	confirm       Confirm
+	leaseSeconds  int
+	leaseUntil    time.Time
+	strictLease   bool
+	failing       string
+	warnedTypes   map[string]bool
+	announcedNews string
+}
+
+func (a *Agent) now() time.Time {
+	if a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
+}
+
+func (a *Agent) logf(format string, args ...any) {
+	if a.Log != nil {
+		a.Log.Printf(format, args...)
+	}
+}
+
+func (a *Agent) info() AgentInfo {
+	host, _ := os.Hostname()
+	return AgentInfo{Version: a.Version, Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH}
+}
+
+// Run enrolls if needed and then works until ctx ends (returning nil) or Observe revokes the agent (ErrRevoked).
+// Results that could not be posted are kept in the state directory for the next run.
+func (a *Agent) Run(ctx context.Context) error {
+	if a.Sched == nil {
+		a.Sched = NewScheduler()
+	}
+	if err := a.State.Prepare(); err != nil {
+		return err
+	}
+	if warning := EphemeralStateWarning(a.State.Dir); warning != "" {
+		a.logf("warning: %s", warning)
+	}
+	key, err := a.State.LoadOrCreateKey()
+	if err != nil {
+		return err
+	}
+	cred, err := a.State.LoadCredential()
+	if err != nil {
+		return err
+	}
+	if cred == nil {
+		if cred, err = a.enroll(ctx, key); err != nil {
+			return err
+		}
+	}
+	a.cred = cred
+	a.Client.SetIdentity(key, cred.Credential)
+	a.logf("agent %s ready (observe-private-agent %s)", cred.AgentID, a.Version)
+
+	a.Sender.Client = a.Client
+	a.Sender.Info = a.info()
+	a.Sender.SpoolPath = a.State.path(spoolFile)
+	a.Sender.Log = a.Log
+	if n, err := a.Sender.LoadSpool(); err != nil {
+		a.logf("could not read the result spool: %v", err)
+	} else if n > 0 {
+		a.logf("replaying %d results kept from the last run", n)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); a.Sender.Run(runCtx) }()
+	runner := &checkRunner{agent: a}
+	go func() { defer wg.Done(); runner.loop(runCtx) }()
+
+	pollErr := a.pollLoop(runCtx)
+	cancel()
+	runner.wait()
+	wg.Wait()
+
+	if !errors.Is(pollErr, ErrRevoked) {
+		flushCtx, stop := context.WithTimeout(context.Background(), finalFlushTimeout)
+		a.Sender.Flush(flushCtx)
+		stop()
+	}
+	if err := a.Sender.SaveSpool(); err != nil {
+		a.logf("could not write the result spool: %v", err)
+	}
+	if errors.Is(pollErr, context.Canceled) && ctx.Err() != nil {
+		return nil
+	}
+	return pollErr
+}
+
+// enroll trades the one-time token for a credential. It retries what may pass (Observe down, network) and gives up
+// on what will not (a spent or unknown token).
+func (a *Agent) enroll(ctx context.Context, key []byte) (*Credential, error) {
+	if a.Cfg.EnrollToken == "" {
+		return nil, errors.New("this agent is not enrolled yet and OBSERVE_ENROLL_TOKEN is not set: create a private agent in Observe and pass its enroll token")
+	}
+	info := a.info()
+	req := EnrollRequest{
+		EnrollToken: a.Cfg.EnrollToken,
+		PublicKey:   PublicKey(key),
+		Hostname:    info.Hostname,
+		OS:          info.OS,
+		Arch:        info.Arch,
+		Version:     a.Version,
+	}
+	wait := 5 * time.Second
+	for {
+		resp, err := a.Client.Enroll(ctx, req)
+		if err == nil {
+			cred := Credential{AgentID: resp.AgentID, Credential: resp.Credential, IssuedAt: a.now().UTC()}
+			if err := a.State.SaveCredential(cred); err != nil {
+				return nil, fmt.Errorf("enrolled, but could not save the credential (the enroll token is now spent): %w", err)
+			}
+			if resp.PollSeconds > 0 {
+				a.setPollInterval(time.Duration(resp.PollSeconds) * time.Second)
+			}
+			a.logf("enrolled as agent %s", resp.AgentID)
+			return &cred, nil
+		}
+		switch status := statusOf(err); status {
+		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusGone, http.StatusUnprocessableEntity:
+			return nil, fmt.Errorf("enrollment was refused (the token may be spent, expired or wrong, or the plan does not allow private agents): %w", err)
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			wait = orDefault(retryAfterOf(err), transport.DefaultRetryAfter)
+		}
+		a.logf("could not enroll, retrying in %s: %v", wait.Round(time.Second), err)
+		if !sleep(ctx, wait) {
+			return nil, ctx.Err()
+		}
+		if wait < 5*time.Minute {
+			wait *= 2
+		}
+	}
+}
+
+func retryAfterOf(err error) time.Duration {
+	var api *APIError
+	if errors.As(err, &api) {
+		return api.RetryAfter
+	}
+	return 0
+}
+
+func sleep(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (a *Agent) setPollInterval(d time.Duration) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.pollInterval = d
+}
+
+// pollLoop fetches assignments until ctx ends or the agent is revoked.
+func (a *Agent) pollLoop(ctx context.Context) error {
+	for {
+		next, err := a.poll(ctx)
+		if errors.Is(err, ErrRevoked) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !sleep(ctx, jitter(next)) {
+			return ctx.Err()
+		}
+	}
+}
+
+// jitter spreads polls by up to 10% so a fleet restarted together does not poll together.
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	return d + time.Duration(rand.Int63n(int64(d)/10+1))
+}
+
+// poll fetches the assignments once and applies them. It returns how long to wait before the next poll.
+func (a *Agent) poll(ctx context.Context) (time.Duration, error) {
+	a.mu.Lock()
+	etag := a.etag
+	a.mu.Unlock()
+
+	got, err := a.Client.Assignments(ctx, etag)
+	if err != nil {
+		return a.pollFailed(ctx, err)
+	}
+	a.recovered()
+	if got == nil { // 304: nothing changed
+		a.mu.Lock()
+		a.renewLease(a.leaseSeconds, a.strictLease)
+		wait := a.pollWait()
+		a.mu.Unlock()
+		a.maybeRotate(ctx, false)
+		return wait, nil
+	}
+
+	now := a.now()
+	checks := a.runnable(got.Checks)
+	a.Sched.Apply(checks, now)
+	if n := a.Sched.RunNow(got.RunNow, now); n > 0 {
+		a.logf("running %d check(s) now, as asked", n)
+	}
+
+	a.mu.Lock()
+	a.etag = got.Version
+	a.confirm = got.Confirm
+	a.renewLease(got.LeaseSeconds, got.StrictLease)
+	if got.PollSeconds > 0 {
+		a.pollInterval = time.Duration(got.PollSeconds) * time.Second
+	}
+	wait := a.pollWait()
+	newer := got.LatestAgentVersion != "" && got.LatestAgentVersion != a.Version && got.LatestAgentVersion != a.announcedNews
+	if newer {
+		a.announcedNews = got.LatestAgentVersion
+	}
+	a.mu.Unlock()
+	if newer {
+		a.logf("a newer agent is available: %s (running %s)", got.LatestAgentVersion, a.Version)
+	}
+	a.maybeRotate(ctx, got.Rotate)
+	return wait, nil
+}
+
+// runnable keeps the checks this agent can run: HTTP ones. Ping and DNS checks come with a later release.
+func (a *Agent) runnable(checks []httpcheck.Check) []httpcheck.Check {
+	out := make([]httpcheck.Check, 0, len(checks))
+	for _, c := range checks {
+		switch strings.ToLower(c.Type) {
+		case "", "http", "https":
+			c.Type = "http"
+			out = append(out, c)
+		default:
+			a.mu.Lock()
+			if a.warnedTypes == nil {
+				a.warnedTypes = map[string]bool{}
+			}
+			first := !a.warnedTypes[c.Type]
+			a.warnedTypes[c.Type] = true
+			a.mu.Unlock()
+			if first {
+				a.logf("this agent version cannot run %q checks yet; they are skipped (upgrade the agent)", c.Type)
+			}
+		}
+	}
+	return out
+}
+
+// pollWait is the interval to the next poll. Callers hold a.mu.
+func (a *Agent) pollWait() time.Duration {
+	d := a.pollInterval
+	if a.PollEvery > 0 {
+		d = a.PollEvery
+	}
+	if d <= 0 {
+		d = defaultPoll
+	}
+	if a.PollEvery <= 0 {
+		if d < minPoll {
+			d = minPoll
+		}
+		if d > maxPoll {
+			d = maxPoll
+		}
+	}
+	return d
+}
+
+// renewLease extends the lease after a successful poll. Callers hold a.mu.
+func (a *Agent) renewLease(seconds int, strict bool) {
+	a.leaseSeconds, a.strictLease = seconds, strict
+	if seconds > 0 {
+		a.leaseUntil = a.now().Add(time.Duration(seconds) * time.Second)
+	} else {
+		a.leaseUntil = time.Time{}
+	}
+}
+
+// leaseExpired reports whether Observe has been out of reach for longer than a strict lease allows. Without a
+// strict lease the agent keeps checking while Observe is away: the results are buffered and replayed.
+func (a *Agent) leaseExpired(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.strictLease && !a.leaseUntil.IsZero() && now.After(a.leaseUntil)
+}
+
+func (a *Agent) recovered() {
+	a.mu.Lock()
+	was := a.failing
+	a.failing = ""
+	a.mu.Unlock()
+	if was != "" {
+		a.logf("Observe is reachable again")
+	}
+}
+
+// pollFailed decides what a failed poll means.
+func (a *Agent) pollFailed(ctx context.Context, err error) (time.Duration, error) {
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	var api *APIError
+	if errors.As(err, &api) {
+		switch {
+		case api.Status == http.StatusUnauthorized:
+			return 0, fmt.Errorf("%w (%v)", ErrRevoked, err)
+		case api.Status == http.StatusForbidden:
+			// The plan no longer includes private agents: stop checking, keep the credential, look again later.
+			a.Sched.Clear()
+			a.mu.Lock()
+			a.etag = ""
+			a.mu.Unlock()
+			a.logFailure(fmt.Sprintf("Observe says this account's plan does not allow private agents; checking paused, trying again in %s: %v", a.planBackoff().Round(time.Minute), err))
+			return a.planBackoff(), nil
+		case api.Status == http.StatusTooManyRequests || api.Status == http.StatusServiceUnavailable:
+			wait := orDefault(api.RetryAfter, transport.DefaultRetryAfter)
+			a.logFailure(fmt.Sprintf("Observe asked the agent to slow down (%v); polling again in %s", err, wait.Round(time.Second)))
+			return wait, nil
+		}
+	}
+	a.logFailure(fmt.Sprintf("could not fetch assignments, keeping the current ones: %v", err))
+	return failedPollRetry, nil
+}
+
+func (a *Agent) planBackoff() time.Duration {
+	if a.PlanBackoff > 0 {
+		return a.PlanBackoff
+	}
+	return planBackoff
+}
+
+// logFailure logs the first of a run of failures; recovered() ends the run.
+func (a *Agent) logFailure(message string) {
+	a.mu.Lock()
+	first := a.failing != message
+	a.failing = message
+	a.mu.Unlock()
+	if first {
+		a.logf("%s", message)
+	}
+}
+
+// maybeRotate swaps the credential when Observe asks (rotate: true) or it is older than RotateEvery.
+func (a *Agent) maybeRotate(ctx context.Context, asked bool) {
+	every := a.RotateEvery
+	if every <= 0 {
+		every = defaultRotateAge
+	}
+	if !asked && a.now().Sub(a.cred.IssuedAt) < every {
+		return
+	}
+	resp, err := a.Client.Rotate(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.logf("could not rotate the credential, will try again: %v", err)
+		}
+		return
+	}
+	next := Credential{AgentID: a.cred.AgentID, Credential: resp.Credential, IssuedAt: a.now().UTC()}
+	if err := a.State.SaveCredential(next); err != nil {
+		// The new credential is live on the server: use it for this run even if it cannot be kept.
+		a.logf("rotated the credential but could not save it (a restart will need a new enrollment): %v", err)
+	}
+	key, _ := a.Client.identity()
+	a.Client.SetIdentity(key, next.Credential)
+	a.cred = &next
+	a.logf("credential rotated")
+}
+
+// checkRunner is the scheduler's driver: it hands due checks to goroutines, a bounded number at a time.
+type checkRunner struct {
+	agent    *Agent
+	wg       sync.WaitGroup
+	mu       sync.Mutex
+	inFlight int
+}
+
+func (r *checkRunner) wait() { r.wg.Wait() }
+
+func (r *checkRunner) loop(ctx context.Context) {
+	a := r.agent
+	tick := a.TickEvery
+	if tick <= 0 {
+		tick = defaultTick
+	}
+	limit := a.Concurrency
+	if limit <= 0 {
+		limit = defaultConcurrent
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		now := a.now()
+		if a.leaseExpired(now) && a.Sched.Len() > 0 {
+			a.Sched.Clear()
+			a.mu.Lock()
+			a.etag = ""
+			a.mu.Unlock()
+			a.logf("the lease from Observe ran out and Observe is out of reach: checks paused until it answers")
+			continue
+		}
+		r.mu.Lock()
+		free := limit - r.inFlight
+		r.mu.Unlock()
+		if free <= 0 {
+			continue
+		}
+		for _, check := range a.Sched.Due(now, free) {
+			r.mu.Lock()
+			r.inFlight++
+			r.mu.Unlock()
+			r.wg.Add(1)
+			go func() {
+				defer r.wg.Done()
+				defer func() {
+					r.mu.Lock()
+					r.inFlight--
+					r.mu.Unlock()
+				}()
+				a.runCheck(ctx, check)
+				a.Sched.Done(check.MonitorID, a.now())
+			}()
+		}
+	}
+}
+
+// runCheck runs one check and queues its result. A failure is checked once more after Observe's confirm delay,
+// from this same place, so a blip does not become an incident; the later verdict is the one reported.
+func (a *Agent) runCheck(ctx context.Context, check httpcheck.Check) {
+	checkedAt := a.now()
+	out := a.Runner.Run(ctx, check)
+	if ctx.Err() != nil {
+		return
+	}
+	a.mu.Lock()
+	confirm := a.confirm
+	a.mu.Unlock()
+	wantsConfirm := check.ConfirmOnFailure == nil || *check.ConfirmOnFailure
+	if !out.Up && !out.Blocked && confirm.Enabled && wantsConfirm {
+		if !sleep(ctx, time.Duration(confirm.DelayMs)*time.Millisecond) {
+			return
+		}
+		checkedAt = a.now()
+		out = a.Runner.Run(ctx, check)
+		if ctx.Err() != nil {
+			return
+		}
+	}
+	a.Sender.Enqueue(NewResult(check, out, checkedAt))
+}

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/shaferllc/observe-agent/internal/policy"
 )
 
 func newRunner(policy HostChecker) *Runner {
@@ -262,5 +264,18 @@ func TestMagicVariableShapes(t *testing.T) {
 	v := MagicVariables(time.Date(2026, 12, 2, 10, 41, 7, 0, time.UTC))
 	if v["{{timestamp}}"] != "1796208067" || v["{{iso8601}}"] != "2026-12-02T10:41:07+00:00" || len(v["{{uuid}}"]) != 36 || len(v["{{random}}"]) != 16 {
 		t.Fatalf("%v", v)
+	}
+}
+
+type unresolvable struct{}
+
+func (unresolvable) CheckHost(ctx context.Context, host string) error {
+	return &policy.ResolveError{Host: host, Err: errors.New("no such host")}
+}
+
+func TestRunUnresolvableTargetIsAFailureNotARefusal(t *testing.T) {
+	out := newRunner(unresolvable{}).Run(context.Background(), Check{URL: "http://nope.invalid/", ExpectedCodes: "200", MaxRedirects: 5})
+	if out.Up || out.Blocked || out.ErrorMessage != "Could not resolve host: nope.invalid" {
+		t.Fatalf("%+v", out)
 	}
 }

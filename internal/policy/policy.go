@@ -16,9 +16,34 @@ import (
 )
 
 var (
-	metadataAddrs = []netip.Addr{netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("fd00:ec2::254")}
-	metadataHosts = []string{"metadata.google.internal"}
+	// Cloud metadata endpoints: the whole link-local range (AWS, GCP, Azure, DigitalOcean and Oracle serve theirs
+	// from it, and nothing else a monitor should reach lives there), plus the ones that sit elsewhere.
+	metadataPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("fd00:ec2::/32"),
+	}
+	metadataAddrs = []netip.Addr{
+		netip.MustParseAddr("100.100.100.200"), // Alibaba Cloud
+		netip.MustParseAddr("192.0.0.192"),     // Oracle Cloud (legacy)
+		netip.MustParseAddr("168.63.129.16"),   // Azure wire server
+	}
+	metadataHosts = []string{"metadata.google.internal", "metadata.goog", "instance-data", "instance-data.ec2.internal"}
+
+	nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFour   = netip.MustParsePrefix("2002::/16")
 )
+
+// ResolveError is a host the agent could not resolve, so could not check against the policy. It is a failure to
+// check, not a refusal, and fails closed: a name the agent cannot resolve is not sent to a proxy that might.
+type ResolveError struct {
+	Host string
+	Err  error
+}
+
+func (e *ResolveError) Error() string { return "Could not resolve host: " + e.Host }
+
+func (e *ResolveError) Unwrap() error { return e.Err }
 
 // Resolver looks up a host's addresses; the tests replace it.
 type Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -37,6 +62,10 @@ type Policy struct {
 
 // Parse builds a policy from the OBSERVE_ALLOW_TARGETS value: CIDRs (10.0.0.0/8), bare IPs and host globs
 // (*.corp.example.com, db-*), separated by commas or spaces. An empty value allows every target.
+//
+// In a glob, * stands for part of one DNS label and never crosses a dot: *.corp.example.com matches
+// api.corp.example.com but not a.b.corp.example.com or api.corp.example.com.evil.net, and db-* matches db-1 but not
+// db-1.evil.net. Write one * per label to allow more levels (*.*.corp.example.com).
 func Parse(allow string, blockMetadata bool) (*Policy, error) {
 	p := &Policy{blockMetadata: blockMetadata, metadataAllowed: map[string]bool{}, resolve: systemResolve}
 	for _, token := range strings.FieldsFunc(allow, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }) {
@@ -58,7 +87,7 @@ func Parse(allow string, blockMetadata bool) (*Policy, error) {
 				continue
 			}
 			glob := strings.ToLower(strings.TrimSuffix(token, "."))
-			re, err := regexp.Compile("^" + strings.ReplaceAll(regexp.QuoteMeta(glob), `\*`, ".*") + "$")
+			re, err := regexp.Compile("^" + strings.ReplaceAll(regexp.QuoteMeta(glob), `\*`, "[^.]*") + "$")
 			if err != nil {
 				return nil, fmt.Errorf("OBSERVE_ALLOW_TARGETS: %q is not a host pattern: %w", token, err)
 			}
@@ -81,6 +110,10 @@ func (p *Policy) UseResolver(r Resolver) { p.resolve = r }
 // ExemptProxies reads the proxies the environment configures (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) and exempts their
 // addresses from the dial check: with a proxy the agent connects to the proxy, and the target is checked by name
 // and address before the request instead.
+//
+// That check is weaker than the dial check: the proxy resolves the name again itself, so a name that changes its
+// answer between the two lookups is not caught. A name that cannot be resolved here is refused, not sent to the
+// proxy. To enforce the policy strictly, keep the targets in NO_PROXY so the agent connects to them directly.
 func (p *Policy) ExemptProxies() {
 	p.proxies = map[string]bool{}
 	for _, raw := range []string{"http://target.invalid/", "https://target.invalid/"} {
@@ -130,12 +163,37 @@ func (p *Policy) inCIDRs(addr netip.Addr) bool {
 }
 
 func isMetadataAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if embedded, ok := embeddedIPv4(addr); ok {
+		addr = embedded
+	}
+	for _, prefix := range metadataPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
 	for _, m := range metadataAddrs {
 		if addr == m {
 			return true
 		}
 	}
 	return false
+}
+
+// embeddedIPv4 is the IPv4 address inside a NAT64 (64:ff9b::/96) or 6to4 (2002::/16) IPv6 address, so those
+// spellings of a metadata address are caught too.
+func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.Is6() {
+		return netip.Addr{}, false
+	}
+	b := addr.As16()
+	switch {
+	case nat64Prefix.Contains(addr):
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case sixToFour.Contains(addr):
+		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+	}
+	return netip.Addr{}, false
 }
 
 // CheckAddr is the verdict for one address a host resolved to (host is what the URL said).
@@ -175,10 +233,10 @@ func (p *Policy) CheckHost(ctx context.Context, host string) error {
 	}
 	addrs, err := p.resolve(ctx, host)
 	if err != nil || len(addrs) == 0 {
-		if p.Restricted() && !globOK {
-			return fmt.Errorf("%s could not be resolved to check it against OBSERVE_ALLOW_TARGETS", host)
+		if err == nil {
+			err = errors.New("no addresses")
 		}
-		return nil // the request itself will report the DNS failure
+		return &ResolveError{Host: host, Err: err}
 	}
 	for _, addr := range addrs {
 		if err := p.CheckAddr(host, addr); err != nil {

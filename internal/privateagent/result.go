@@ -1,0 +1,63 @@
+package privateagent
+
+import (
+	"time"
+
+	"github.com/shaferllc/observe-agent/internal/httpcheck"
+	"github.com/shaferllc/observe-agent/internal/ulid"
+)
+
+// Result is one check's verdict as posted to Observe. Nullable fields are sent as null, as in the API contract.
+type Result struct {
+	ID                  string            `json:"id"`
+	MonitorID           string            `json:"monitor_id"`
+	Type                string            `json:"type"`
+	CheckedAt           string            `json:"checked_at"`
+	Up                  bool              `json:"up"`
+	ResponseCode        *int              `json:"response_code"`
+	ResponseTimeMs      int               `json:"response_time_ms"`
+	TTFBMs              *int              `json:"ttfb_ms"`
+	DownloadMs          *int              `json:"download_ms"`
+	ErrorMessage        *string           `json:"error_message"`
+	FailureReason       *string           `json:"failure_reason"`
+	ResponseBodySnippet *string           `json:"response_body_snippet"`
+	ResponseHeaders     map[string]string `json:"response_headers"`
+	TLSExpiresAt        *string           `json:"tls_expires_at"`
+	PendingConfirm      bool              `json:"pending_confirm"`
+	ConfirmToken        *string           `json:"confirm_token"`
+}
+
+// NewResult turns an outcome into a result for the check, stamped with the time the check started.
+func NewResult(check httpcheck.Check, out httpcheck.Outcome, checkedAt time.Time) Result {
+	r := Result{
+		ID:             ulid.New(checkedAt),
+		MonitorID:      check.MonitorID,
+		Type:           check.Type,
+		CheckedAt:      checkedAt.UTC().Format("2006-01-02T15:04:05Z"),
+		Up:             out.Up,
+		ResponseCode:   out.ResponseCode,
+		ResponseTimeMs: out.ResponseTimeMs,
+		TTFBMs:         out.TTFBMs,
+		DownloadMs:     out.DownloadMs,
+		ErrorMessage:   textOrNil(out.ErrorMessage),
+		FailureReason:  textOrNil(out.FailureReason),
+	}
+	if out.BodySnippet != "" {
+		r.ResponseBodySnippet = &out.BodySnippet
+	}
+	if len(out.Headers) > 0 {
+		r.ResponseHeaders = out.Headers
+	}
+	if out.TLSExpiresAt != nil {
+		expires := out.TLSExpiresAt.UTC().Format("2006-01-02T15:04:05Z")
+		r.TLSExpiresAt = &expires
+	}
+	return r
+}
+
+func textOrNil(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
