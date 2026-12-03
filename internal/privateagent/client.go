@@ -2,6 +2,7 @@ package privateagent
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -116,7 +117,8 @@ func NewNonce() (string, error) {
 }
 
 // SigningMessage is the five lines the signature covers, joined by newlines without a trailing one: timestamp,
-// nonce, upper-case method, the request path (no query) and the lowercase hex sha256 of the exact body bytes.
+// nonce, upper-case method, the request target (the path, plus "?" and the query exactly as sent when there is one)
+// and the lowercase hex sha256 of the exact body bytes.
 func SigningMessage(timestamp int64, nonce, method, path string, body []byte) string {
 	sum := sha256.Sum256(body)
 	return strings.Join([]string{
@@ -222,11 +224,16 @@ type AgentInfo struct {
 	Arch     string `json:"arch"`
 }
 
+// ResultsResponse says what became of every posted result: each is in exactly one count. Duplicates and dropped
+// results are not sent again, so the whole batch leaves the buffer after a 200.
 type ResultsResponse struct {
-	Accepted  int `json:"accepted"`
+	Recorded  int `json:"recorded"`
 	Duplicate int `json:"duplicate"`
 	Dropped   int `json:"dropped"`
 }
+
+// gzipOver is the body size from which a results batch is sent gzip-compressed.
+const gzipOver = 4 << 10
 
 // PostResults sends a signed batch.
 func (c *Client) PostResults(ctx context.Context, req ResultsRequest) (ResultsResponse, error) {
@@ -235,7 +242,17 @@ func (c *Client) PostResults(ctx context.Context, req ResultsRequest) (ResultsRe
 	if err != nil {
 		return out, err
 	}
-	_, err = c.do(ctx, http.MethodPost, "/results", body, true, &out)
+	var extra []http.Header
+	if len(body) > gzipOver {
+		// The signature covers the bytes on the wire, so the body is compressed before it is signed.
+		var packed bytes.Buffer
+		zw := gzip.NewWriter(&packed)
+		if _, err := zw.Write(body); err == nil && zw.Close() == nil {
+			body = packed.Bytes()
+			extra = append(extra, http.Header{"Content-Encoding": {"gzip"}})
+		}
+	}
+	_, err = c.do(ctx, http.MethodPost, "/results", body, true, &out, extra...)
 	return out, err
 }
 
@@ -298,7 +315,7 @@ func (c *Client) sendOnce(ctx context.Context, method, path string, body []byte,
 	timestamp := c.now().Unix()
 	req.Header.Set("X-Observe-Timestamp", strconv.FormatInt(timestamp, 10))
 	req.Header.Set("X-Observe-Nonce", nonce)
-	req.Header.Set("X-Observe-Signature", Signature(key, timestamp, nonce, method, req.URL.EscapedPath(), body))
+	req.Header.Set("X-Observe-Signature", Signature(key, timestamp, nonce, method, req.URL.RequestURI(), body))
 	for _, h := range extra {
 		for name, values := range h {
 			req.Header[name] = values

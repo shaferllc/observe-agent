@@ -427,10 +427,12 @@ func (a *Agent) pollFailed(ctx context.Context, err error) (time.Duration, error
 		case api.Status == http.StatusForbidden:
 			// Suspended, or the plan no longer includes private agents: stop checking, keep the credential, look
 			// again later.
-			a.Sched.Clear()
-			a.mu.Lock()
-			a.etag = ""
-			a.mu.Unlock()
+			if api.Code != "plan_limit" { // past the plan's agent limit the checks keep running and their results are kept
+				a.Sched.Clear()
+				a.mu.Lock()
+				a.etag = ""
+				a.mu.Unlock()
+			}
 			a.logFailure(fmt.Sprintf("Observe refuses this agent (%s); checking paused, trying again in %s: %v", api.Code, a.planBackoff().Round(time.Minute), err))
 			return a.planBackoff(), nil
 		case api.Status == http.StatusTooManyRequests || api.Status == http.StatusServiceUnavailable || api.Status == http.StatusNotFound:

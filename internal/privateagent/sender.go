@@ -22,6 +22,8 @@ const (
 	FlushEvery = 10 * time.Second
 	// MaxBufferAge is how long unsent results are kept: a day, like the metrics agent. Observe refuses older ones.
 	MaxBufferAge = 24 * time.Hour
+	// MaxBodyBytes keeps a batch's JSON under Observe's 1 MB limit (after decompression) with room to spare.
+	MaxBodyBytes = 900_000
 	// MaxBuffered bounds memory when Observe stays away: the oldest results go first.
 	MaxBuffered = 200_000
 
@@ -48,6 +50,7 @@ type Sender struct {
 	lastSpool  time.Time
 	spoolDirty bool
 	failing    bool
+	maxBatch   int // 0 = BatchSize; halved when Observe answers 413
 	wake       chan struct{}
 }
 
@@ -218,9 +221,21 @@ func (s *Sender) nextBatch() (batch []Result, spooled, ok bool) {
 	if s.buf.Len() == 0 || s.throttle.Blocked(now) {
 		return nil, false, false
 	}
-	n := s.buf.Len()
-	if n > BatchSize {
-		n = BatchSize
+	limit := BatchSize
+	if s.maxBatch > 0 && s.maxBatch < limit {
+		limit = s.maxBatch
+	}
+	n, size := 0, 0
+	for _, r := range s.buf.Items() {
+		if n >= limit {
+			break
+		}
+		encoded, _ := json.Marshal(r)
+		if n > 0 && size+len(encoded)+1 > MaxBodyBytes {
+			break
+		}
+		size += len(encoded) + 1
+		n++
 	}
 	return append([]Result(nil), s.buf.Items()[:n]...), s.replaying, true
 }
@@ -232,6 +247,11 @@ func (s *Sender) settle(sent int, err error) bool {
 	now := s.now()
 	if err == nil {
 		s.buf.Drop(sent)
+		if s.maxBatch > 0 {
+			if s.maxBatch *= 2; s.maxBatch >= BatchSize {
+				s.maxBatch = 0
+			}
+		}
 		if s.failing {
 			s.failing = false
 			s.logf("results are reaching Observe again (%d still to send)", s.buf.Len())
@@ -273,8 +293,13 @@ func (s *Sender) settle(sent int, err error) bool {
 			hold = planBackoff
 		case api.Status == http.StatusNotFound:
 			hold = orDefault(api.RetryAfter, transport.DefaultRetryAfter) // the feature is off on the server for now
+		case api.Status == http.StatusRequestEntityTooLarge && sent > 1:
+			// Too large: send smaller batches. Nothing is lost and nothing needs to wait.
+			s.maxBatch = sent / 2
+			s.logf("Observe found a batch of %d results too large; sending %d at a time", sent, s.maxBatch)
+			return true
 		case api.Status == http.StatusBadRequest || api.Status == http.StatusRequestEntityTooLarge || api.Status == http.StatusUnprocessableEntity:
-			drop = true
+			drop = true // a malformed batch (a client bug) or one result that is itself too large: resending changes nothing
 		case api.Status >= 500:
 			hold = orDefault(api.RetryAfter, 30*time.Second)
 		default:

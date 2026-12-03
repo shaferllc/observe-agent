@@ -174,3 +174,113 @@ func TestLostRotateReplyIsRetriedWithTheOldCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSignatureCoversTheQueryStringAsSent(t *testing.T) {
+	withQuery := SigningMessage(1, "n", "GET", "/api/private-agent/v1/assignments?x=1&y=2", nil)
+	without := SigningMessage(1, "n", "GET", "/api/private-agent/v1/assignments", nil)
+	if !strings.Contains(withQuery, "\n/api/private-agent/v1/assignments?x=1&y=2\n") || withQuery == without || strings.Contains(without, "?") {
+		t.Fatalf("with %q without %q", withQuery, without)
+	}
+	// The client signs the request target as it goes on the wire, so a query on the base URL is covered.
+	f := newFakeObserve(t)
+	key, _ := State{Dir: t.TempDir()}.LoadOrCreateKey()
+	f.set(func() { f.publicKey = key.Public().(ed25519.PublicKey) })
+	c := &Client{Base: f.server.URL + APIPath, HTTP: http.DefaultClient}
+	c.SetIdentity(key, f.credential)
+	if _, _, err := c.send(context.Background(), http.MethodGet, "/assignments?since=7&b=%2F", nil, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.badSigs != 0 || f.signedPaths[len(f.signedPaths)-1] != "GET /api/private-agent/v1/assignments?since=7&b=%2F" {
+		t.Fatalf("badSigs=%d signed=%v", f.badSigs, f.signedPaths)
+	}
+}
+
+func TestLargeBatchesAreGzippedSignedOverTheCompressedBytesAndIdempotent(t *testing.T) {
+	f := newFakeObserve(t)
+	s := testSender(t, f, "")
+	for i := 0; i < 50; i++ {
+		s.Enqueue(resultAt(i, sendClock))
+	}
+	s.Flush(context.Background())
+	f.mu.Lock()
+	encodings, bad := append([]string(nil), f.postEncodings...), f.badSigs
+	f.mu.Unlock()
+	if len(encodings) != 1 || encodings[0] != "gzip" || bad != 0 || len(f.received()) != 50 {
+		t.Fatalf("encodings=%v badSigs=%d received=%d", encodings, bad, len(f.received()))
+	}
+	// A retry of the same results (a lost answer) is counted as duplicates and changes nothing.
+	for i := 0; i < 50; i++ {
+		s.Enqueue(resultAt(i, sendClock))
+	}
+	s.Flush(context.Background())
+	if len(f.received()) != 50 || s.Pending() != 0 {
+		t.Fatalf("received=%d pending=%d", len(f.received()), s.Pending())
+	}
+}
+
+func TestBatchesStayUnderTheBodyLimitAndShrinkOn413(t *testing.T) {
+	f := newFakeObserve(t)
+	s := testSender(t, f, "")
+	big := strings.Repeat("x", 8000) // 8 KB of headers per result, like the largest diagnostics allow
+	for i := 0; i < 500; i++ {
+		r := resultAt(i, sendClock)
+		r.ResponseHeaders = map[string]string{"X-Big": big}
+		s.Enqueue(r)
+	}
+	s.Flush(context.Background())
+	f.mu.Lock()
+	over := 0
+	for _, size := range f.postSizes {
+		if size > 1<<20 {
+			over++
+		}
+	}
+	posts := len(f.postSizes)
+	f.mu.Unlock()
+	if over != 0 || posts < 4 || s.Pending() != 0 || len(f.received()) != 500 {
+		t.Fatalf("over=%d posts=%d pending=%d received=%d", over, posts, s.Pending(), len(f.received()))
+	}
+
+	// A 413 on a batch of more than one result halves the batch; nothing is dropped.
+	g := newFakeObserve(t)
+	refusals := 0
+	g.set(func() {
+		g.resultsHook = func(req ResultsRequest) (int, string) {
+			if len(req.Results) > 3 {
+				refusals++
+				return http.StatusRequestEntityTooLarge, ""
+			}
+			return 0, ""
+		}
+	})
+	t2 := testSender(t, g, "")
+	for i := 0; i < 20; i++ {
+		t2.Enqueue(resultAt(i, sendClock))
+	}
+	t2.Flush(context.Background())
+	if t2.Pending() != 0 || len(g.received()) != 20 || refusals == 0 {
+		t.Fatalf("pending=%d received=%d refusals=%d", t2.Pending(), len(g.received()), refusals)
+	}
+}
+
+func TestPlanLimitKeepsCheckingAndBuffering(t *testing.T) {
+	site := target(t, func(w http.ResponseWriter, r *http.Request) {})
+	f := newFakeObserve(t)
+	f.set(func() { f.assignments["checks"] = []any{checkFor(site.URL, map[string]any{"interval_s": 3600})} })
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	a.PlanBackoff = time.Hour
+	stop := runAgent(t, a)
+	waitFor(t, "a check", func() bool { return a.Sched.Len() == 1 })
+	f.set(func() {
+		f.assignStatus, f.errorCode, f.assignments["version"] = http.StatusForbidden, "plan_limit", "v2"
+	})
+	time.Sleep(300 * time.Millisecond)
+	if a.Sched.Len() != 1 {
+		t.Fatal("plan_limit must not drop the assigned checks")
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+}

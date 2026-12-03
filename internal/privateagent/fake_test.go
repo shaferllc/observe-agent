@@ -1,6 +1,8 @@
 package privateagent
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -41,6 +43,9 @@ type fakeObserve struct {
 	lastETag       string
 	enrollRequests []EnrollRequest
 	nonces         map[string]bool
+	seenIDs        map[string]bool
+	postEncodings  []string
+	postSizes      []int
 	userAgents     []string
 	signedPaths    []string
 	// errorCode is the "error" code the forced assignStatus / enrollStatus answers carry.
@@ -55,7 +60,7 @@ type fakeObserve struct {
 
 func newFakeObserve(t *testing.T) *fakeObserve {
 	t.Helper()
-	f := &fakeObserve{t: t, enrollToken: "obe_enroll_good", credential: "oba_first", nextCred: "oba_second", assignments: map[string]any{"version": "v1", "poll_seconds": 1, "checks": []any{}}, nonces: map[string]bool{}}
+	f := &fakeObserve{t: t, enrollToken: "obe_enroll_good", credential: "oba_first", nextCred: "oba_second", assignments: map[string]any{"version": "v1", "poll_seconds": 1, "checks": []any{}}, nonces: map[string]bool{}, seenIDs: map[string]bool{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/private-agent/v1/enroll", f.enroll)
 	mux.HandleFunc("/api/private-agent/v1/assignments", f.assign)
@@ -93,7 +98,7 @@ func (f *fakeObserve) verifySignature(w http.ResponseWriter, r *http.Request, bo
 	}
 	raw, decodeErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(header, "ed25519="))
 	sum := sha256.Sum256(body)
-	message := strings.Join([]string{ts, nonce, r.Method, r.URL.Path, hex.EncodeToString(sum[:])}, "\n")
+	message := strings.Join([]string{ts, nonce, r.Method, r.URL.RequestURI(), hex.EncodeToString(sum[:])}, "\n")
 	valid := nonceFormat.MatchString(nonce) && strings.HasPrefix(header, "ed25519=") && decodeErr == nil && key != nil &&
 		ed25519.Verify(key, []byte(message), raw)
 	if !valid {
@@ -107,7 +112,7 @@ func (f *fakeObserve) verifySignature(w http.ResponseWriter, r *http.Request, bo
 	}
 	f.nonces[nonce] = true
 	f.userAgents = append(f.userAgents, r.UserAgent())
-	f.signedPaths = append(f.signedPaths, r.Method+" "+r.URL.Path)
+	f.signedPaths = append(f.signedPaths, r.Method+" "+r.URL.RequestURI())
 	return true
 }
 
@@ -188,9 +193,24 @@ func (f *fakeObserve) results(w http.ResponseWriter, r *http.Request) {
 		f.apiError(w, f.resultsStatus, f.errorCode)
 		return
 	}
+	f.postEncodings = append(f.postEncodings, r.Header.Get("Content-Encoding"))
+	// The signature covers the bytes on the wire (compressed or not); the limits apply after decompression.
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			f.apiError(w, http.StatusRequestEntityTooLarge, "too_large")
+			return
+		}
+		body, _ = io.ReadAll(io.LimitReader(zr, 1<<20+1))
+	}
+	if len(body) > 1<<20 {
+		f.apiError(w, http.StatusRequestEntityTooLarge, "too_large")
+		return
+	}
+	f.postSizes = append(f.postSizes, len(body))
 	var req ResultsRequest
-	if json.Unmarshal(body, &req) != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "json"})
+	if json.Unmarshal(body, &req) != nil || len(req.Results) > 500 {
+		f.apiError(w, http.StatusUnprocessableEntity, "validation")
 		return
 	}
 	if f.resultsHook != nil {
@@ -202,8 +222,19 @@ func (f *fakeObserve) results(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Results are idempotent per id: a repeat is a duplicate and changes nothing.
+	fresh := req.Results[:0:0]
+	for _, res := range req.Results {
+		if f.seenIDs[res.ID] {
+			continue
+		}
+		f.seenIDs[res.ID] = true
+		fresh = append(fresh, res)
+	}
+	duplicates := len(req.Results) - len(fresh)
+	req.Results = fresh
 	f.batches = append(f.batches, req)
-	writeJSON(w, http.StatusOK, map[string]int{"accepted": len(req.Results)})
+	writeJSON(w, http.StatusOK, map[string]int{"recorded": len(fresh), "duplicate": duplicates, "dropped": 0})
 }
 
 func (f *fakeObserve) rotate(w http.ResponseWriter, r *http.Request) {

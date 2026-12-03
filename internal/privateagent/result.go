@@ -22,9 +22,6 @@ type Result struct {
 	FailureReason       *string           `json:"failure_reason"`
 	ResponseBodySnippet *string           `json:"response_body_snippet"`
 	ResponseHeaders     map[string]string `json:"response_headers"`
-	TLSExpiresAt        *string           `json:"tls_expires_at"`
-	PendingConfirm      bool              `json:"pending_confirm"`
-	ConfirmToken        *string           `json:"confirm_token"`
 }
 
 // NewResult turns an outcome into a result for the check, stamped with the time the check started.
@@ -47,10 +44,6 @@ func NewResult(check httpcheck.Check, out httpcheck.Outcome, checkedAt time.Time
 	}
 	if len(out.Headers) > 0 {
 		r.ResponseHeaders = out.Headers
-	}
-	if out.TLSExpiresAt != nil {
-		expires := out.TLSExpiresAt.UTC().Format("2006-01-02T15:04:05Z")
-		r.TLSExpiresAt = &expires
 	}
 	return r
 }
