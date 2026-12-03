@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -487,7 +488,7 @@ func TestAnAssignmentAnswerOverTheReadCapIsAClearError(t *testing.T) {
 func noICMP() *netcheck.Runner {
 	return &netcheck.Runner{
 		Policy:     allowEverything{},
-		ListenICMP: func(string, string) (netcheck.ICMPConn, error) { return nil, os.ErrPermission },
+		ListenICMP: func(string, string) (netcheck.ICMPConn, error) { return nil, syscall.EPERM },
 	}
 }
 

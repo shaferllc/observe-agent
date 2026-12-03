@@ -57,6 +57,16 @@ func (e *ResolveError) Error() string { return "Could not resolve host: " + e.Ho
 
 func (e *ResolveError) Unwrap() error { return e.Err }
 
+// RefusedError is a target the policy does not allow: a metadata address or name, or one outside OBSERVE_ALLOW_TARGETS.
+// Callers tell a refusal from a connection failure with errors.As, not by reading the message.
+type RefusedError struct{ Reason string }
+
+func (e *RefusedError) Error() string { return e.Reason }
+
+func refusal(format string, args ...any) error {
+	return &RefusedError{Reason: fmt.Sprintf(format, args...)}
+}
+
 // Resolver looks up a host's addresses; the tests replace it.
 type Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 
@@ -225,10 +235,10 @@ func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 func (p *Policy) CheckAddr(host string, addr netip.Addr) error {
 	addr = canonical(addr)
 	if p.blockMetadata && isMetadataAddr(addr) && !p.metadataAllowed[addr.String()] {
-		return fmt.Errorf("%s is a cloud metadata address, blocked by the agent (set OBSERVE_BLOCK_METADATA=false or list the address in OBSERVE_ALLOW_TARGETS to allow it)", addr)
+		return refusal("%s is a cloud metadata address, blocked by the agent (set OBSERVE_BLOCK_METADATA=false or list the address in OBSERVE_ALLOW_TARGETS to allow it)", addr)
 	}
 	if p.Restricted() && !p.globMatches(normalizeHost(host)) && !p.inCIDRs(addr) {
-		return fmt.Errorf("%s (%s) is outside OBSERVE_ALLOW_TARGETS", host, addr)
+		return refusal("%s (%s) is outside OBSERVE_ALLOW_TARGETS", host, addr)
 	}
 	return nil
 }
@@ -245,13 +255,13 @@ func (p *Policy) CheckHost(ctx context.Context, host string) error {
 	if p.blockMetadata {
 		for _, name := range metadataHosts {
 			if host == name && !p.metadataAllowed[name] {
-				return fmt.Errorf("%s is a cloud metadata host, blocked by the agent (set OBSERVE_BLOCK_METADATA=false or list it in OBSERVE_ALLOW_TARGETS to allow it)", host)
+				return refusal("%s is a cloud metadata host, blocked by the agent (set OBSERVE_BLOCK_METADATA=false or list it in OBSERVE_ALLOW_TARGETS to allow it)", host)
 			}
 		}
 	}
 	globOK := p.globMatches(host)
 	if p.Restricted() && !globOK && len(p.cidrs) == 0 {
-		return fmt.Errorf("%s is outside OBSERVE_ALLOW_TARGETS", host)
+		return refusal("%s is outside OBSERVE_ALLOW_TARGETS", host)
 	}
 	if !p.blockMetadata && !p.Restricted() {
 		return nil

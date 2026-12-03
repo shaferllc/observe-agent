@@ -233,3 +233,26 @@ func TestZonedAddressesAreCheckedWithoutTheirZone(t *testing.T) {
 		t.Error("CheckAddr must see through the zone")
 	}
 }
+
+func TestRefusalsAreTypedAndAResolveFailureIsNot(t *testing.T) {
+	p, err := Parse("10.0.0.0/8", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.UseResolver(fakeResolver(map[string][]string{}))
+	var refused *RefusedError
+	if err := p.CheckAddr("example.com", netip.MustParseAddr("8.8.8.8")); !errors.As(err, &refused) {
+		t.Fatalf("outside the allowlist: %v", err)
+	}
+	if err := p.CheckAddr("x", netip.MustParseAddr("169.254.169.254")); !errors.As(err, &refused) {
+		t.Fatalf("metadata address: %v", err)
+	}
+	if err := p.CheckHost(context.Background(), "metadata.google.internal"); !errors.As(err, &refused) {
+		t.Fatalf("metadata host: %v", err)
+	}
+	err = p.CheckHost(context.Background(), "nowhere.invalid")
+	var resolve *ResolveError
+	if errors.As(err, &refused) || !errors.As(err, &resolve) {
+		t.Fatalf("an unresolvable name is a failure to check, not a refusal: %v", err)
+	}
+}

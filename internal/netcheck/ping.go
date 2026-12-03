@@ -2,13 +2,16 @@ package netcheck
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/icmp"
@@ -69,15 +72,19 @@ func (r *Runner) runPing(ctx context.Context, c httpcheck.Check, timeout time.Du
 		reason := "Could not resolve host: " + host
 		return failure(reason, reason)
 	}
-	// The address used is the one the policy approved: a name cannot answer differently between check and send.
-	var target netip.Addr
+	// Only addresses the policy approves are pinged, and the one pinged is the one approved: a name cannot answer
+	// differently between the check and the send.
+	var targets []netip.Addr
+	var denied error
 	for _, addr := range addrs {
 		if err := r.Policy.CheckAddr(host, addr); err != nil {
-			return refused(err)
+			denied = cmp.Or(denied, err)
+			continue
 		}
-		if !target.IsValid() {
-			target = addr
-		}
+		targets = append(targets, addr)
+	}
+	if len(targets) == 0 {
+		return refused(denied)
 	}
 
 	count := c.Count
@@ -86,24 +93,67 @@ func (r *Runner) runPing(ctx context.Context, c httpcheck.Check, timeout time.Du
 	}
 	count = min(count, maxPingCount)
 
+	return r.pingAny(ctx, host, targets, count, timeout)
+}
+
+// pingAny pings the addresses one after another and is up on the first that answers, so a name with an address the
+// host cannot reach (an IPv6 one on an IPv4-only network) still works. Each address gets an equal share of what is left
+// of the time. When none answers it reports the last loss; when no address could even get a socket, that.
+func (r *Runner) pingAny(ctx context.Context, host string, targets []netip.Addr, count int, timeout time.Duration) httpcheck.Outcome {
+	deadline, _ := ctx.Deadline()
+	var last, lastReached httpcheck.Outcome
+	var reached bool
+	skipped := map[bool]error{}
+	for i, target := range targets {
+		if skipped[target.Is6()] != nil {
+			continue
+		}
+		share := time.Until(deadline) / time.Duration(len(targets)-i)
+		if share <= 0 {
+			break
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, share)
+		out, socketErr := r.pingAddr(attemptCtx, host, target, count, min(timeout, share))
+		cancel()
+		if socketErr != nil {
+			skipped[target.Is6()] = socketErr
+			last = out
+			continue
+		}
+		if out.Up {
+			return out
+		}
+		lastReached, reached = out, true
+	}
+	if reached {
+		return lastReached
+	}
+	return last
+}
+
+// pingAddr sends count echo requests to one address. socketErr is set when no ICMP socket could be opened for it.
+func (r *Runner) pingAddr(ctx context.Context, host string, target netip.Addr, count int, timeout time.Duration) (httpcheck.Outcome, error) {
 	conn, raw, err := r.openICMP(target)
 	if err != nil {
-		return httpcheck.Outcome{
-			ErrorState:    httpcheck.ErrorICMPUnavailable,
-			ErrorMessage:  "The agent cannot open an ICMP socket: " + err.Error(),
-			FailureReason: "ICMP unavailable on the agent host",
+		if icmpDenied(err) {
+			return httpcheck.Outcome{
+				ErrorState:    httpcheck.ErrorICMPUnavailable,
+				ErrorMessage:  "The agent cannot open an ICMP socket: " + err.Error(),
+				FailureReason: "ICMP unavailable on the agent host",
+			}, err
 		}
+		reason := "Could not open an ICMP socket"
+		return httpcheck.Outcome{ErrorMessage: reason + ": " + clip(err.Error()), FailureReason: reason}, err
 	}
 	defer conn.Close()
 
 	rtts := pingOnce(ctx, conn, raw, target, count, timeout)
 	received := len(rtts)
 	if received == 0 {
-		reason := "Packet loss 100%"
 		return httpcheck.Outcome{
 			ErrorMessage:  fmt.Sprintf("No echo reply from %s (%d sent, 0 received)", host, count),
-			FailureReason: reason,
-		}
+			FailureReason: "Packet loss 100%",
+		}, nil
 	}
 	var total time.Duration
 	for _, rtt := range rtts {
@@ -113,7 +163,7 @@ func (r *Runner) runPing(ctx context.Context, c httpcheck.Check, timeout time.Du
 	if lost := count - received; lost > 0 {
 		out.ErrorMessage = fmt.Sprintf("Packet loss %d%% (%d of %d replies)", lost*100/count, received, count)
 	}
-	return out
+	return out, nil
 }
 
 // openICMP opens an unprivileged datagram ICMP socket, or a raw one when the system refuses that (raw needs root or
@@ -131,7 +181,13 @@ func (r *Runner) openICMP(target netip.Addr) (conn ICMPConn, raw bool, err error
 	if rerr == nil {
 		return conn, true, nil
 	}
-	return nil, false, fmt.Errorf("%v; %v", derr, rerr)
+	return nil, false, errors.Join(derr, rerr)
+}
+
+// icmpDenied is whether a listen error means the host does not allow this agent an ICMP socket (no permission, or no
+// ICMP support): the one case that is a state to fix on the agent host rather than a failure of the target.
+func icmpDenied(err error) bool {
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPROTONOSUPPORT)
 }
 
 // pingOnce sends count echo requests one after another and returns the round-trip time of each one answered.
