@@ -3,6 +3,7 @@ package privateagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -483,11 +485,108 @@ func TestAnAssignmentAnswerOverTheReadCapIsAClearError(t *testing.T) {
 	}
 }
 
+func TestConfirmJobRunsOnceAndAnswersWithItsToken(t *testing.T) {
+	var hits, late atomic.Int32
+	site := target(t, func(w http.ResponseWriter, r *http.Request) { hits.Add(1) })
+	stale := target(t, func(w http.ResponseWriter, r *http.Request) { late.Add(1) })
+	f := newFakeObserve(t)
+	f.set(func() {
+		f.assignments["version"] = "v1"
+		f.assignments["confirm_jobs"] = []any{
+			map[string]any{"monitor_id": "mon-9", "token": "tok-1", "deadline": time.Now().Add(time.Minute).Unix(), "check": checkFor(site.URL, map[string]any{"monitor_id": "mon-9"})},
+			map[string]any{"monitor_id": "mon-8", "token": "tok-2", "deadline": time.Now().Add(-time.Second).Unix(), "check": checkFor(stale.URL, map[string]any{"monitor_id": "mon-8"})},
+		}
+	})
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	stop := runAgent(t, a)
+	waitFor(t, "the confirm answer", func() bool { return len(f.received()) >= 1 })
+	time.Sleep(100 * time.Millisecond)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	got := f.received()
+	if len(got) != 1 || got[0].MonitorID != "mon-9" || got[0].ConfirmToken != "tok-1" || !got[0].Up {
+		t.Fatalf("results %+v", got)
+	}
+	if hits.Load() != 1 || late.Load() != 0 || a.Sched.Len() != 0 {
+		t.Fatalf("hits=%d late=%d scheduled=%d: a confirm job runs once and isn't scheduled; one past its deadline is skipped", hits.Load(), late.Load(), a.Sched.Len())
+	}
+}
+
+func TestConfirmJobsShareTheAgentsConcurrencyLimit(t *testing.T) {
+	var inFlight, peak atomic.Int32
+	release := make(chan struct{})
+	site := target(t, func(w http.ResponseWriter, r *http.Request) {
+		now := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			old := peak.Load()
+			if now <= old || peak.CompareAndSwap(old, now) {
+				break
+			}
+		}
+		<-release
+	})
+	f := newFakeObserve(t)
+	f.set(func() {
+		f.assignments["version"] = "v1"
+		jobs := []any{}
+		for i := range 5 {
+			id := fmt.Sprintf("mon-%d", i)
+			jobs = append(jobs, map[string]any{"monitor_id": id, "token": "tok-" + id, "deadline": time.Now().Add(time.Minute).Unix(), "check": checkFor(site.URL, map[string]any{"monitor_id": id})})
+		}
+		f.assignments["confirm_jobs"] = jobs
+	})
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	a.Concurrency = 2
+	stop := runAgent(t, a)
+	waitFor(t, "two confirm checks in flight", func() bool { return inFlight.Load() == 2 })
+	time.Sleep(150 * time.Millisecond)
+	if got := inFlight.Load(); got != 2 {
+		t.Fatalf("%d confirm checks in flight with Concurrency 2", got)
+	}
+	close(release)
+	waitFor(t, "all five answers", func() bool { return len(f.received()) >= 5 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if peak.Load() > 2 {
+		t.Fatalf("peak %d checks in flight, want at most 2", peak.Load())
+	}
+}
+
+func TestGroupFailoverChecksStopWhenTheLeaseLapsesButOwnChecksKeepRunning(t *testing.T) {
+	site := target(t, func(w http.ResponseWriter, r *http.Request) {})
+	f := newFakeObserve(t)
+	f.set(func() {
+		f.assignments["version"] = "v1"
+		f.assignments["lease_seconds"] = 1
+		f.assignments["checks"] = []any{
+			checkFor(site.URL, map[string]any{"monitor_id": "own"}),
+			checkFor(site.URL, map[string]any{"monitor_id": "grp", "group_failover": true}),
+		}
+	})
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	stop := runAgent(t, a)
+	defer stop()
+	waitFor(t, "both checks scheduled", func() bool { return a.Sched.Len() == 2 })
+	f.set(func() {
+		f.assignStatus = http.StatusServiceUnavailable
+		f.errorCode = "unavailable"
+		f.retryAfter = "1"
+	})
+	waitFor(t, "the group check to be handed back", func() bool {
+		_, own := a.Sched.Check("own")
+		_, grp := a.Sched.Check("grp")
+		return own && !grp
+	})
+}
+
 // noICMP is a ping runner on a host that allows no ICMP sockets.
 func noICMP() *netcheck.Runner {
 	return &netcheck.Runner{
 		Policy:     allowEverything{},
-		ListenICMP: func(string, string) (netcheck.ICMPConn, error) { return nil, os.ErrPermission },
+		ListenICMP: func(string, string) (netcheck.ICMPConn, error) { return nil, syscall.EPERM },
 	}
 }
 
@@ -557,5 +656,39 @@ func TestNetworkChecksAreSkippedWhenTheAgentHasNoNetworkRunner(t *testing.T) {
 	kept := a.runnable([]httpcheck.Check{{MonitorID: "a", Type: "tcp"}, {MonitorID: "b", Type: "http"}})
 	if len(kept) != 1 || kept[0].MonitorID != "b" {
 		t.Fatalf("kept %+v", kept)
+	}
+}
+
+func TestATCPConfirmJobRunsWithTheNetworkRunner(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	f := newFakeObserve(t)
+	f.set(func() {
+		f.assignments["version"] = "v1"
+		f.assignments["confirm_jobs"] = []any{map[string]any{
+			"monitor_id": "tcp-9", "token": "tok-tcp", "deadline": time.Now().Add(time.Minute).Unix(),
+			"check": map[string]any{"monitor_id": "tcp-9", "type": "tcp", "interval_s": 3600, "timeout_s": 5, "host": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port},
+		}}
+	})
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	a.Net.Policy = allowEverything{}
+	stop := runAgent(t, a)
+	waitFor(t, "the confirm answer", func() bool { return len(f.received()) >= 1 })
+	_ = stop()
+	got := f.received()[0]
+	if !got.Up || got.Type != "tcp" || got.ConfirmToken != "tok-tcp" || got.ResponseCode != nil {
+		t.Fatalf("result %+v", got)
 	}
 }

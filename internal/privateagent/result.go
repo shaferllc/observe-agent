@@ -24,6 +24,8 @@ type Result struct {
 	ResponseHeaders     map[string]string `json:"response_headers"`
 	// TLSExpiresAt is when the HTTPS target's certificate expires (RFC 3339, UTC); Observe's SSL expiry alert uses it.
 	TLSExpiresAt *string `json:"tls_expires_at,omitempty"`
+	// ConfirmToken is set on the answer to a confirm job (ConfirmJob.Token).
+	ConfirmToken string `json:"confirm_token,omitempty"`
 	// ErrorState is sent only when the check could not run (icmp_unavailable): Observe then records no verdict.
 	ErrorState string `json:"error_state,omitempty"`
 }

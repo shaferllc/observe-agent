@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,10 +29,10 @@ func (allowAll) CheckAddr(string, netip.Addr) error      { return nil }
 type refuseAll struct{}
 
 func (refuseAll) CheckHost(context.Context, string) error {
-	return errors.New("outside OBSERVE_ALLOW_TARGETS")
+	return &policy.RefusedError{Reason: "outside OBSERVE_ALLOW_TARGETS"}
 }
 func (refuseAll) CheckAddr(string, netip.Addr) error {
-	return errors.New("outside OBSERVE_ALLOW_TARGETS")
+	return &policy.RefusedError{Reason: "outside OBSERVE_ALLOW_TARGETS"}
 }
 
 func runner() *Runner { return &Runner{Policy: allowAll{}} }
@@ -262,7 +263,7 @@ func TestPingWithoutAnyICMPSocketIsUnavailableNotDown(t *testing.T) {
 	var networks []string
 	r := &Runner{Policy: allowAll{}, ListenICMP: func(network, _ string) (ICMPConn, error) {
 		networks = append(networks, network)
-		return nil, os.ErrPermission
+		return nil, syscall.EPERM
 	}}
 	out := r.Run(context.Background(), pingCheck())
 	if out.Up || out.ErrorState != httpcheck.ErrorICMPUnavailable {
@@ -277,7 +278,7 @@ func TestPingFallsBackToRawSocket(t *testing.T) {
 	conn := newFakeICMP(nil)
 	r := &Runner{Policy: allowAll{}, ListenICMP: func(network, _ string) (ICMPConn, error) {
 		if network == "udp4" {
-			return nil, os.ErrPermission
+			return nil, syscall.EPERM
 		}
 		return conn, nil
 	}}
@@ -466,6 +467,200 @@ func TestDNSQueryTimeoutIsDown(t *testing.T) {
 	check.TimeoutSeconds = 1
 	out := runner().Run(context.Background(), check)
 	if out.Up || !strings.Contains(out.FailureReason, "timed out") {
+		t.Fatalf("outcome %+v", out)
+	}
+}
+
+func TestPingOtherListenErrorIsAnOrdinaryFailureNotIcmpUnavailable(t *testing.T) {
+	r := &Runner{Policy: allowAll{}, ListenICMP: func(string, string) (ICMPConn, error) {
+		return nil, syscall.EMFILE
+	}}
+	out := r.Run(context.Background(), pingCheck())
+	if out.Up || out.ErrorState != "" || out.FailureReason != "Could not open an ICMP socket" {
+		t.Fatalf("outcome %+v", out)
+	}
+}
+
+func TestPingProtocolNotSupportedIsIcmpUnavailable(t *testing.T) {
+	r := &Runner{Policy: allowAll{}, ListenICMP: func(string, string) (ICMPConn, error) {
+		return nil, syscall.EPROTONOSUPPORT
+	}}
+	if out := r.Run(context.Background(), pingCheck()); out.ErrorState != httpcheck.ErrorICMPUnavailable {
+		t.Fatalf("outcome %+v", out)
+	}
+}
+
+func TestPingTriesTheNextAddressWhenTheFirstDoesNotAnswer(t *testing.T) {
+	silent, answering := newFakeICMP(func(int) bool { return true }), newFakeICMP(nil)
+	conns := []*fakeICMP{silent, answering}
+	r := &Runner{Policy: allowAll{}, ListenICMP: func(string, string) (ICMPConn, error) {
+		conn := conns[0]
+		conns = conns[1:]
+		return conn, nil
+	}}
+	r.Resolve = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("10.0.0.8"), netip.MustParseAddr("10.0.0.9")}, nil
+	}
+	check := pingCheck()
+	check.Host = "router.lan"
+	check.TimeoutSeconds = 6
+	if out := r.Run(context.Background(), check); !out.Up {
+		t.Fatalf("outcome %+v", out)
+	}
+	if !silent.closed || !answering.closed {
+		t.Fatal("a socket was left open")
+	}
+}
+
+func TestPingSkipsAnAddressFamilyTheHostHasNoSocketFor(t *testing.T) {
+	conn := newFakeICMP(nil)
+	r := &Runner{Policy: allowAll{}, ListenICMP: func(network, _ string) (ICMPConn, error) {
+		if strings.HasSuffix(network, "6") || strings.Contains(network, "ipv6") {
+			return nil, syscall.EPROTONOSUPPORT
+		}
+		return conn, nil
+	}}
+	r.Resolve = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("10.0.0.9")}, nil
+	}
+	check := pingCheck()
+	check.Host = "router.lan"
+	check.TimeoutSeconds = 6
+	if out := r.Run(context.Background(), check); !out.Up {
+		t.Fatalf("outcome %+v", out)
+	}
+}
+
+func TestPingOnlyUsesAddressesThePolicyApproves(t *testing.T) {
+	conn := newFakeICMP(nil)
+	r := pingRunner(conn)
+	r.Policy = onlyAddr{allowed: netip.MustParseAddr("10.0.0.9")}
+	r.Resolve = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("10.0.0.7"), netip.MustParseAddr("10.0.0.9")}, nil
+	}
+	check := pingCheck()
+	check.Host = "router.lan"
+	if out := r.Run(context.Background(), check); !out.Up {
+		t.Fatalf("outcome %+v", out)
+	}
+	r.Policy = onlyAddr{allowed: netip.MustParseAddr("10.9.9.9")}
+	if out := r.Run(context.Background(), check); out.Up || !out.Blocked {
+		t.Fatalf("outcome %+v", out)
+	}
+}
+
+// onlyAddr is a policy that lets one address through.
+type onlyAddr struct{ allowed netip.Addr }
+
+func (onlyAddr) CheckHost(context.Context, string) error { return nil }
+func (o onlyAddr) CheckAddr(host string, addr netip.Addr) error {
+	if addr == o.allowed {
+		return nil
+	}
+	return &policy.RefusedError{Reason: addr.String() + " is outside OBSERVE_ALLOW_TARGETS"}
+}
+
+// hostileDNS runs a DNS check against a resolver that answers with whatever the reply function builds.
+func hostileDNS(reply func(q *dns.Msg) *dns.Msg, check httpcheck.Check) httpcheck.Outcome {
+	r := runner()
+	r.DNSExchange = func(_ context.Context, _ string, m *dns.Msg, _ string) (*dns.Msg, time.Duration, error) {
+		return reply(m), time.Millisecond, nil
+	}
+	check.Resolver = "10.1.1.1"
+	return r.Run(context.Background(), check)
+}
+
+func answer(q *dns.Msg, rcode int, rrs ...dns.RR) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetReply(q)
+	m.Rcode = rcode
+	m.Answer = rrs
+	return m
+}
+
+func TestDNSHostileReplyWithMoreThan64AnswersIsBounded(t *testing.T) {
+	out := hostileDNS(func(q *dns.Msg) *dns.Msg {
+		var rrs []dns.RR
+		for i := 0; i < 500; i++ {
+			rrs = append(rrs, aRecord(q.Question[0].Name, "10.0.1."+strconv.Itoa(i%250)))
+		}
+		rrs = append(rrs, aRecord(q.Question[0].Name, "10.9.9.9")) // past the cap: never read
+		return answer(q, dns.RcodeSuccess, rrs...)
+	}, func() httpcheck.Check { c := dnsCheck(""); c.Expected = "10.9.9.9"; return c }())
+	if out.Up || !strings.HasPrefix(out.FailureReason, "Expected 10.9.9.9, got ") || len(out.FailureReason) > 400 {
+		t.Fatalf("outcome %+v (reason %d bytes)", out, len(out.FailureReason))
+	}
+}
+
+func TestDNSHostileOversizeTXTIsClipped(t *testing.T) {
+	check := dnsCheck("")
+	check.RecordType = "TXT"
+	check.Expected = "something else"
+	out := hostileDNS(func(q *dns.Msg) *dns.Msg {
+		return answer(q, dns.RcodeSuccess, &dns.TXT{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET}, Txt: []string{strings.Repeat("x", 60000)}})
+	}, check)
+	if out.Up || len(out.FailureReason) > 400 || len(out.ErrorMessage) > 400 {
+		t.Fatalf("outcome up=%v reason %d bytes message %d bytes", out.Up, len(out.FailureReason), len(out.ErrorMessage))
+	}
+}
+
+func TestDNSAnswerOwnedByAnotherNameDoesNotCount(t *testing.T) {
+	check := dnsCheck("")
+	check.Expected = "6.6.6.6"
+	out := hostileDNS(func(q *dns.Msg) *dns.Msg {
+		return answer(q, dns.RcodeSuccess, aRecord("evil.example.", "6.6.6.6"))
+	}, check)
+	if out.Up || out.FailureReason != "No A records for app.internal" {
+		t.Fatalf("outcome %+v", out)
+	}
+}
+
+func TestDNSCNAMEChainRecordsCountButOtherTypesDoNot(t *testing.T) {
+	check := dnsCheck("")
+	check.Expected = "10.0.0.5"
+	out := hostileDNS(func(q *dns.Msg) *dns.Msg {
+		return answer(q, dns.RcodeSuccess,
+			&dns.CNAME{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET}, Target: "real.internal."},
+			aRecord("real.internal.", "10.0.0.5"))
+	}, check)
+	if !out.Up {
+		t.Fatalf("outcome %+v", out)
+	}
+}
+
+func TestDNSCNAMEQueryKeepsOnlyCNAMEAnswers(t *testing.T) {
+	check := dnsCheck("")
+	check.RecordType = "CNAME"
+	check.Expected = "10.0.0.5"
+	out := hostileDNS(func(q *dns.Msg) *dns.Msg {
+		return answer(q, dns.RcodeSuccess,
+			&dns.CNAME{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET}, Target: "real.internal."},
+			aRecord("real.internal.", "10.0.0.5"))
+	}, check)
+	if out.Up || out.FailureReason != "Expected 10.0.0.5, got real.internal" {
+		t.Fatalf("outcome %+v", out)
+	}
+}
+
+func TestDNSMalformedRepliesAreDownNotACrash(t *testing.T) {
+	for name, reply := range map[string]func(q *dns.Msg) *dns.Msg{
+		"nil record": func(q *dns.Msg) *dns.Msg { return answer(q, dns.RcodeSuccess, nil) },
+		"empty record data": func(q *dns.Msg) *dns.Msg {
+			return answer(q, dns.RcodeSuccess, &dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA}})
+		},
+		"server failure": func(q *dns.Msg) *dns.Msg { return answer(q, dns.RcodeServerFailure) },
+	} {
+		out := hostileDNS(reply, dnsCheck(""))
+		if out.Up || out.FailureReason == "" {
+			t.Fatalf("%s: outcome %+v", name, out)
+		}
+	}
+	r := runner()
+	r.DNSExchange = func(context.Context, string, *dns.Msg, string) (*dns.Msg, time.Duration, error) {
+		return nil, 0, errors.New("dns: overflow unpacking uint16")
+	}
+	check := dnsCheck("10.1.1.1")
+	if out := r.Run(context.Background(), check); out.Up || out.FailureReason != "DNS query for app.internal failed" {
 		t.Fatalf("outcome %+v", out)
 	}
 }

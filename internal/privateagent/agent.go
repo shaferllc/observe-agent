@@ -73,7 +73,37 @@ type Agent struct {
 	failing       string
 	warnedTypes   map[string]bool
 	announcedNews string
+	// confirmJobs tracks running confirm jobs, so a shutdown waits for their results.
+	confirmJobs sync.WaitGroup
+	// slots bounds the checks in flight at once, the scheduler's and confirm jobs' together (Concurrency).
+	slots     chan struct{}
+	slotsOnce sync.Once
 }
+
+// checkSlots is the semaphore shared by scheduled checks and confirm jobs: Concurrency slots (defaultConcurrent
+// when unset).
+func (a *Agent) checkSlots() chan struct{} {
+	a.slotsOnce.Do(func() {
+		limit := a.Concurrency
+		if limit <= 0 {
+			limit = defaultConcurrent
+		}
+		a.slots = make(chan struct{}, limit)
+	})
+	return a.slots
+}
+
+// acquireSlot waits for a free check slot; false when ctx ends first.
+func (a *Agent) acquireSlot(ctx context.Context) bool {
+	select {
+	case a.checkSlots() <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (a *Agent) releaseSlot() { <-a.checkSlots() }
 
 func (a *Agent) now() time.Time {
 	if a.Now != nil {
@@ -157,6 +187,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	cancel()
 	runner.wait()
+	a.confirmJobs.Wait()
 	wg.Wait()
 
 	if !errors.Is(pollErr, ErrRevoked) {
@@ -348,6 +379,7 @@ func (a *Agent) poll(ctx context.Context) (time.Duration, error) {
 	if n := a.Sched.RunNow(got.RunNow, now); n > 0 {
 		a.logf("running %d check(s) now, as asked", n)
 	}
+	a.startConfirmJobs(ctx, got.ConfirmJobs, now)
 
 	a.mu.Lock()
 	a.etag = got.ETag
@@ -443,6 +475,65 @@ func (a *Agent) renewLease(seconds int, strict bool) {
 	} else {
 		a.leaseUntil = time.Time{}
 	}
+}
+
+// leaseLapsed reports whether the last successful poll is older than the lease: group failover checks stop then,
+// since another member of the group has taken their monitors over.
+func (a *Agent) leaseLapsed(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.leaseUntil.IsZero() && now.After(a.leaseUntil)
+}
+
+// startConfirmJobs runs each confirm job once, in the background, and queues its answer with the job's token. A job
+// past its deadline, or of a type this agent can't run, is skipped. Jobs take check slots like scheduled checks, so
+// a burst of them never runs more than Concurrency checks at once; one still waiting for a slot at its deadline is
+// dropped (Observe has decided without it).
+func (a *Agent) startConfirmJobs(ctx context.Context, jobs []ConfirmJob, now time.Time) {
+	for _, job := range jobs {
+		if job.Token == "" || (job.Deadline > 0 && now.Unix() >= job.Deadline) {
+			continue
+		}
+		check := job.Check
+		if check.MonitorID == "" {
+			check.MonitorID = job.MonitorID
+		}
+		runnable := a.runnable([]httpcheck.Check{check})
+		if len(runnable) == 0 {
+			continue
+		}
+		check = runnable[0]
+		a.confirmJobs.Add(1)
+		deadline := job.Deadline
+		go func() {
+			defer a.confirmJobs.Done()
+			if !a.acquireSlot(ctx) {
+				return
+			}
+			defer a.releaseSlot()
+			if deadline > 0 && a.now().Unix() >= deadline {
+				return
+			}
+			a.runConfirmJob(ctx, check, job.Token)
+		}()
+	}
+}
+
+// runConfirmJob runs a sibling's check once (the sibling already re-checked it) and queues the answer.
+func (a *Agent) runConfirmJob(ctx context.Context, check httpcheck.Check, token string) {
+	checkedAt := a.now()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			a.logf("confirm check %s crashed: %v", check.MonitorID, recovered)
+		}
+	}()
+	out := a.execute(ctx, check)
+	if ctx.Err() != nil {
+		return
+	}
+	result := NewResult(check, out, checkedAt)
+	result.ConfirmToken = token
+	a.Sender.Enqueue(result)
 }
 
 // leaseExpired reports whether Observe has been out of reach for longer than a strict lease allows. Without a
@@ -587,12 +678,11 @@ func credentialPrefix(credential string) string {
 	return credential
 }
 
-// checkRunner is the scheduler's driver: it hands due checks to goroutines, a bounded number at a time.
+// checkRunner is the scheduler's driver: it hands due checks to goroutines, a bounded number at a time (the agent's
+// check slots, shared with confirm jobs).
 type checkRunner struct {
-	agent    *Agent
-	wg       sync.WaitGroup
-	mu       sync.Mutex
-	inFlight int
+	agent *Agent
+	wg    sync.WaitGroup
 }
 
 func (r *checkRunner) wait() { r.wg.Wait() }
@@ -603,10 +693,7 @@ func (r *checkRunner) loop(ctx context.Context) {
 	if tick <= 0 {
 		tick = defaultTick
 	}
-	limit := a.Concurrency
-	if limit <= 0 {
-		limit = defaultConcurrent
-	}
+	slots := a.checkSlots()
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 	for {
@@ -624,24 +711,27 @@ func (r *checkRunner) loop(ctx context.Context) {
 			a.logf("the lease from Observe ran out and Observe is out of reach: checks paused until it answers")
 			continue
 		}
-		r.mu.Lock()
-		free := limit - r.inFlight
-		r.mu.Unlock()
+		if a.leaseLapsed(now) {
+			if n := a.Sched.Drop(func(check httpcheck.Check) bool { return check.GroupFailover }); n > 0 {
+				a.mu.Lock()
+				a.etag = ""
+				a.mu.Unlock()
+				a.logf("the lease from Observe ran out: %d group check(s) handed back to the group's other agents until Observe answers", n)
+			}
+		}
+		free := cap(slots) - len(slots)
 		if free <= 0 {
 			continue
 		}
 		for _, check := range a.Sched.Due(now, free) {
-			r.mu.Lock()
-			r.inFlight++
-			r.mu.Unlock()
 			r.wg.Add(1)
 			go func() {
 				defer r.wg.Done()
-				defer func() {
-					r.mu.Lock()
-					r.inFlight--
-					r.mu.Unlock()
-				}()
+				if !a.acquireSlot(ctx) {
+					a.Sched.Done(check.MonitorID, a.now())
+					return
+				}
+				defer a.releaseSlot()
 				a.runCheck(ctx, check)
 				a.Sched.Done(check.MonitorID, a.now())
 			}()

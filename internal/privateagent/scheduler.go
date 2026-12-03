@@ -123,6 +123,20 @@ func (s *Scheduler) Apply(checks []httpcheck.Check, now time.Time) {
 	}
 }
 
+// Drop removes the checks that match and says how many it removed.
+func (s *Scheduler) Drop(match func(httpcheck.Check) bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dropped := 0
+	for id, e := range s.entries {
+		if match(e.check) {
+			delete(s.entries, id)
+			dropped++
+		}
+	}
+	return dropped
+}
+
 // Clear drops every check (Observe said this agent may no longer run any).
 func (s *Scheduler) Clear() {
 	s.mu.Lock()

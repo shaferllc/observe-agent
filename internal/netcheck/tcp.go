@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/shaferllc/observe-agent/internal/httpcheck"
+	"github.com/shaferllc/observe-agent/internal/policy"
 )
 
 // maxTCPRead bounds how much of a reply is read when the check expects one.
@@ -117,8 +118,9 @@ func tcpFailure(ctx context.Context, err error, host string, port int, timeout t
 		reason = "Port " + p + " unreachable"
 		message = err.Error()
 	default:
-		if msg := policyRefusal(err); msg != "" {
-			return refused(errors.New(msg))
+		var refusal *policy.RefusedError
+		if errors.As(err, &refusal) {
+			return refused(refusal)
 		}
 		reason = "Port " + p + " could not be reached"
 		message = err.Error()
@@ -133,13 +135,4 @@ func isResolve(err error) bool {
 
 func isUnreachable(err error) bool {
 	return errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)
-}
-
-// policyRefusal is the policy's reason when the guarded dialer refused every address the host resolved to.
-func policyRefusal(err error) string {
-	text := err.Error()
-	if strings.Contains(text, "OBSERVE_ALLOW_TARGETS") || strings.Contains(text, "metadata") {
-		return text
-	}
-	return ""
 }

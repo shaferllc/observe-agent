@@ -2,6 +2,7 @@ package netcheck
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -12,11 +13,14 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/shaferllc/observe-agent/internal/httpcheck"
+	"github.com/shaferllc/observe-agent/internal/policy"
 )
 
 const (
 	// maxDNSAnswers bounds how many records of a reply are looked at.
 	maxDNSAnswers = 64
+	// maxDNSRecordBytes bounds the text kept of one record.
+	maxDNSRecordBytes = 1024
 	// dnsBufferSize is the EDNS0 payload size offered to the resolver.
 	dnsBufferSize = 1232
 	defaultResolv = "/etc/resolv.conf"
@@ -43,8 +47,9 @@ func (r *Runner) runDNS(ctx context.Context, c httpcheck.Check, timeout time.Dur
 
 	server, err := r.resolverAddress(ctx, c.Resolver)
 	if err != nil {
-		if msg := err.Error(); strings.HasPrefix(msg, "refused:") {
-			return refused(fmt.Errorf("%s", strings.TrimPrefix(msg, "refused: ")))
+		var refusal *policy.RefusedError
+		if errors.As(err, &refusal) {
+			return refused(refusal)
 		}
 		return failure(err.Error(), "No DNS resolver available")
 	}
@@ -78,7 +83,7 @@ func (r *Runner) runDNS(ctx context.Context, c httpcheck.Check, timeout time.Dur
 		return httpcheck.Outcome{ResponseTimeMs: rttMs, ErrorMessage: reason, FailureReason: reason}
 	}
 
-	answers := answerValues(reply, qtype)
+	answers := answerValues(reply, name, qtype)
 	if len(answers.shown) == 0 {
 		reason := "No " + recordType + " records for " + name
 		return httpcheck.Outcome{ResponseTimeMs: rttMs, ErrorMessage: reason, FailureReason: reason}
@@ -119,7 +124,7 @@ func (r *Runner) resolverAddress(ctx context.Context, configured string) (string
 		return "", fmt.Errorf("the resolver %q is not an IP address", configured)
 	}
 	if err := r.Policy.CheckAddr(host, addr); err != nil {
-		return "", fmt.Errorf("refused: %w", err)
+		return "", err
 	}
 	return net.JoinHostPort(addr.String(), port), nil
 }
@@ -130,33 +135,57 @@ type dnsAnswers struct {
 	matchable map[string]bool
 }
 
-func answerValues(reply *dns.Msg, qtype uint16) dnsAnswers {
+// answerValues reads the records of a reply that answer the question: of the asked type, owned by the name asked
+// about or by a name its CNAME chain leads to (a reply may carry records for anything else, so a hostile or broken
+// resolver cannot make an unrelated record look like the answer). A CNAME query keeps only the CNAMEs.
+func answerValues(reply *dns.Msg, name string, qtype uint16) dnsAnswers {
 	out := dnsAnswers{matchable: map[string]bool{}}
+	owners := map[string]bool{dns.CanonicalName(name): true}
 	for i, rr := range reply.Answer {
 		if i >= maxDNSAnswers {
 			break
 		}
-		// A CNAME chain precedes the records asked for; those are the answer.
-		if rr.Header().Rrtype != qtype && qtype != dns.TypeCNAME {
+		if rr == nil || rr.Header() == nil || !owners[dns.CanonicalName(rr.Header().Name)] {
+			continue
+		}
+		if cname, ok := rr.(*dns.CNAME); ok && qtype != dns.TypeCNAME {
+			owners[dns.CanonicalName(cname.Target)] = true
+			continue
+		}
+		if rr.Header().Rrtype != qtype {
 			continue
 		}
 		shown, spellings := recordText(rr)
 		if shown == "" {
 			continue
 		}
-		out.shown = append(out.shown, shown)
+		out.shown = append(out.shown, clipRecord(shown))
 		for _, s := range spellings {
-			out.matchable[normalizeValue(s)] = true
+			out.matchable[normalizeValue(clipRecord(s))] = true
 		}
 	}
 	return out
 }
 
+// clipRecord bounds one record's text (a TXT record can hold kilobytes).
+func clipRecord(text string) string {
+	if len(text) > maxDNSRecordBytes {
+		return text[:maxDNSRecordBytes]
+	}
+	return text
+}
+
 func recordText(rr dns.RR) (string, []string) {
 	switch v := rr.(type) {
 	case *dns.A:
+		if len(v.A) == 0 {
+			return "", nil
+		}
 		return v.A.String(), []string{v.A.String()}
 	case *dns.AAAA:
+		if len(v.AAAA) == 0 {
+			return "", nil
+		}
 		return v.AAAA.String(), []string{v.AAAA.String()}
 	case *dns.CNAME:
 		return strings.TrimSuffix(v.Target, "."), []string{v.Target}
