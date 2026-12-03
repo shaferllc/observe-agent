@@ -169,6 +169,15 @@ type Confirm struct {
 	DelayMs int  `json:"delay_ms"`
 }
 
+// ConfirmJob asks the agent to run a group member's failing check once and answer with Token.
+type ConfirmJob struct {
+	MonitorID string `json:"monitor_id"`
+	Token     string `json:"token"`
+	// Deadline (Unix seconds) is when Observe stops waiting: an answer after it only lands in the history.
+	Deadline int64           `json:"deadline"`
+	Check    httpcheck.Check `json:"check"`
+}
+
 // Assignments is the poll answer: what to run, how often to ask again and what Observe wants done.
 type Assignments struct {
 	Version            string            `json:"version"`
@@ -179,10 +188,12 @@ type Assignments struct {
 	Confirm            Confirm           `json:"confirm"`
 	Checks             []httpcheck.Check `json:"checks"`
 	RunNow             []string          `json:"run_now"`
-	// StrictLease is for group failover (phase 6): stop checking when the lease cannot be renewed.
+	// StrictLease asks the agent to stop every check when the lease cannot be renewed. Group failover checks stop
+	// on their own (httpcheck.Check.GroupFailover), whatever this says.
 	StrictLease bool `json:"strict_lease"`
-	// ConfirmJobs are sibling confirmations (phase 6), not run yet.
-	ConfirmJobs []json.RawMessage `json:"confirm_jobs"`
+	// ConfirmJobs are checks to run once, now, for a sibling in the agent's group whose result is held for
+	// confirmation.
+	ConfirmJobs []ConfirmJob `json:"confirm_jobs"`
 
 	// ETag is the ETag header of the answer, to be sent back as it is in If-None-Match (it falls back to Version).
 	ETag string `json:"-"`

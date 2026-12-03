@@ -70,6 +70,8 @@ type Agent struct {
 	failing       string
 	warnedTypes   map[string]bool
 	announcedNews string
+	// confirmJobs tracks running confirm jobs, so a shutdown waits for their results.
+	confirmJobs sync.WaitGroup
 }
 
 func (a *Agent) now() time.Time {
@@ -154,6 +156,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	cancel()
 	runner.wait()
+	a.confirmJobs.Wait()
 	wg.Wait()
 
 	if !errors.Is(pollErr, ErrRevoked) {
@@ -345,6 +348,7 @@ func (a *Agent) poll(ctx context.Context) (time.Duration, error) {
 	if n := a.Sched.RunNow(got.RunNow, now); n > 0 {
 		a.logf("running %d check(s) now, as asked", n)
 	}
+	a.startConfirmJobs(ctx, got.ConfirmJobs, now)
 
 	a.mu.Lock()
 	a.etag = got.ETag
@@ -420,6 +424,55 @@ func (a *Agent) renewLease(seconds int, strict bool) {
 	} else {
 		a.leaseUntil = time.Time{}
 	}
+}
+
+// leaseLapsed reports whether the last successful poll is older than the lease: group failover checks stop then,
+// since another member of the group has taken their monitors over.
+func (a *Agent) leaseLapsed(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.leaseUntil.IsZero() && now.After(a.leaseUntil)
+}
+
+// startConfirmJobs runs each confirm job once, in the background, and queues its answer with the job's token. A job
+// past its deadline, or of a type this agent can't run, is skipped.
+func (a *Agent) startConfirmJobs(ctx context.Context, jobs []ConfirmJob, now time.Time) {
+	for _, job := range jobs {
+		if job.Token == "" || (job.Deadline > 0 && now.Unix() >= job.Deadline) {
+			continue
+		}
+		check := job.Check
+		if check.MonitorID == "" {
+			check.MonitorID = job.MonitorID
+		}
+		runnable := a.runnable([]httpcheck.Check{check})
+		if len(runnable) == 0 {
+			continue
+		}
+		check = runnable[0]
+		a.confirmJobs.Add(1)
+		go func() {
+			defer a.confirmJobs.Done()
+			a.runConfirmJob(ctx, check, job.Token)
+		}()
+	}
+}
+
+// runConfirmJob runs a sibling's check once (the sibling already re-checked it) and queues the answer.
+func (a *Agent) runConfirmJob(ctx context.Context, check httpcheck.Check, token string) {
+	checkedAt := a.now()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			a.logf("confirm check %s crashed: %v", check.MonitorID, recovered)
+		}
+	}()
+	out := a.Runner.Run(ctx, check)
+	if ctx.Err() != nil {
+		return
+	}
+	result := NewResult(check, out, checkedAt)
+	result.ConfirmToken = token
+	a.Sender.Enqueue(result)
 }
 
 // leaseExpired reports whether Observe has been out of reach for longer than a strict lease allows. Without a
@@ -600,6 +653,14 @@ func (r *checkRunner) loop(ctx context.Context) {
 			a.mu.Unlock()
 			a.logf("the lease from Observe ran out and Observe is out of reach: checks paused until it answers")
 			continue
+		}
+		if a.leaseLapsed(now) {
+			if n := a.Sched.Drop(func(check httpcheck.Check) bool { return check.GroupFailover }); n > 0 {
+				a.mu.Lock()
+				a.etag = ""
+				a.mu.Unlock()
+				a.logf("the lease from Observe ran out: %d group check(s) handed back to the group's other agents until Observe answers", n)
+			}
 		}
 		r.mu.Lock()
 		free := limit - r.inFlight

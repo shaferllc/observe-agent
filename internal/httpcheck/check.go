@@ -61,6 +61,9 @@ type Check struct {
 	MaxRedirects     int
 	UserAgent        string
 	ConfirmOnFailure *bool
+	// GroupFailover marks a check the agent runs as its group's primary for the monitor: it may run it only while its
+	// lease from Observe holds, since another member takes the monitor over once it lapses.
+	GroupFailover bool
 }
 
 // field names the assignment may use for each setting, first match wins.
@@ -81,6 +84,7 @@ var checkFieldAliases = map[string][]string{
 	"max_redirects":    {"max_redirects", "uptime_max_redirects"},
 	"user_agent":       {"user_agent"},
 	"confirm_on_error": {"confirm_on_failure"},
+	"group_failover":   {"group_failover"},
 }
 
 // UnmarshalJSON reads an assignment entry, tolerating the alias names and PHP's habit of encoding an empty array
@@ -160,6 +164,9 @@ func (c *Check) UnmarshalJSON(data []byte) error {
 		if json.Unmarshal(v, &b) == nil {
 			c.ConfirmOnFailure = &b
 		}
+	}
+	if v, ok := get("group_failover"); ok {
+		_ = json.Unmarshal(v, &c.GroupFailover)
 	}
 	return nil
 }

@@ -22,6 +22,8 @@ type Result struct {
 	FailureReason       *string           `json:"failure_reason"`
 	ResponseBodySnippet *string           `json:"response_body_snippet"`
 	ResponseHeaders     map[string]string `json:"response_headers"`
+	// ConfirmToken is set on the answer to a confirm job (ConfirmJob.Token).
+	ConfirmToken string `json:"confirm_token,omitempty"`
 }
 
 // NewResult turns an outcome into a result for the check, stamped with the time the check started.
