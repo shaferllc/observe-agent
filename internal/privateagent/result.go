@@ -22,6 +22,8 @@ type Result struct {
 	FailureReason       *string           `json:"failure_reason"`
 	ResponseBodySnippet *string           `json:"response_body_snippet"`
 	ResponseHeaders     map[string]string `json:"response_headers"`
+	// TLSExpiresAt is when the HTTPS target's certificate expires (RFC 3339, UTC); Observe's SSL expiry alert uses it.
+	TLSExpiresAt *string `json:"tls_expires_at,omitempty"`
 	// ErrorState is sent only when the check could not run (icmp_unavailable): Observe then records no verdict.
 	ErrorState string `json:"error_state,omitempty"`
 }
@@ -44,6 +46,10 @@ func NewResult(check httpcheck.Check, out httpcheck.Outcome, checkedAt time.Time
 	}
 	if out.BodySnippet != "" {
 		r.ResponseBodySnippet = &out.BodySnippet
+	}
+	if out.TLSExpiresAt != nil {
+		expires := out.TLSExpiresAt.UTC().Format("2006-01-02T15:04:05Z")
+		r.TLSExpiresAt = &expires
 	}
 	if len(out.Headers) > 0 {
 		r.ResponseHeaders = out.Headers
