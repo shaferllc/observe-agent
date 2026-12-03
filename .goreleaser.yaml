@@ -5,7 +5,9 @@ version: 2
 project_name: observe-agent
 
 builds:
-  - binary: observe-agent
+  - id: observe-agent
+    main: ./cmd/observe-agent
+    binary: observe-agent
     env: [CGO_ENABLED=0]
     goos: [linux]
     goarch: [amd64, arm64]

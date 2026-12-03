@@ -13,8 +13,8 @@ func TestBufferDropsOldestPastMax(t *testing.T) {
 	for i := int64(1); i <= 5; i++ {
 		b.Push(Sample{TS: i})
 	}
-	if b.Len() != 3 || b.samples[0].TS != 3 {
-		t.Fatalf("buffer = %+v", b.samples)
+	if b.Len() != 3 || b.Items()[0].TS != 3 {
+		t.Fatalf("buffer = %+v", b.Items())
 	}
 }
 

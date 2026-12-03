@@ -93,7 +93,7 @@ Then turn off the server's heartbeat in Observe, or delete the server, so the to
 
 ```sh
 go test ./...
-go build -o observe-agent .
+go build -o observe-agent ./cmd/observe-agent
 ```
 
 Releases are built with [GoReleaser](https://goreleaser.com) (`.goreleaser.yaml`): static Linux binaries for amd64 and arm64, plus `checksums.txt`.
