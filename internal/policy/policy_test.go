@@ -130,12 +130,17 @@ func TestWholeLinkLocalRangeAndEmbeddedFormsAreMetadata(t *testing.T) {
 	for _, host := range []string{
 		"169.254.170.2", "169.254.0.1", "[fe80::1]", "100.100.100.200", "192.0.0.192", "168.63.129.16",
 		"[64:ff9b::a9fe:a9fe]", "[2002:a9fe:a9fe::1]", "[fd00:ec2::254]", "instance-data", "metadata.goog",
+		// A zone must not hide an address from the prefixes (a prefix never contains a zoned address).
+		"fe80::1%eth0", "fe80::a00:27ff:fe4e:66a1%2", "[fe80::1%25en0]",
+		// More spellings of 169.254.169.254: IPv4-mapped, -compatible and -translated, and the translation ranges
+		// whose IPv4 address cannot be read reliably.
+		"::ffff:169.254.169.254", "::a9fe:a9fe", "::ffff:0:a9fe:a9fe", "64:ff9b:1::a9fe:a9fe", "2001:0:4136:e378:8000:63bf:3fff:fdd2",
 	} {
 		if err := p.CheckHost(ctx, host); err == nil || !strings.Contains(err.Error(), "metadata") {
 			t.Errorf("%s should be blocked as metadata, got %v", host, err)
 		}
 	}
-	for _, host := range []string{"169.253.1.1", "10.0.0.1", "[2001:db8::1]", "100.100.100.201"} {
+	for _, host := range []string{"169.253.1.1", "10.0.0.1", "[2001:db8::1]", "100.100.100.201", "::1", "64:ff9b::808:808"} {
 		if err := p.CheckHost(ctx, host); err != nil {
 			t.Errorf("%s is not metadata: %v", host, err)
 		}
@@ -213,4 +218,18 @@ func TestDialContextExemptsTheConfiguredProxy(t *testing.T) {
 		t.Fatalf("the proxy itself must be reachable: %v", err)
 	}
 	conn.Close()
+}
+
+func TestZonedAddressesAreCheckedWithoutTheirZone(t *testing.T) {
+	// The zone is dropped for the allowlist too: 10.0.0.0/8 and a zoned link-local address are different things.
+	p := mustParse(t, "fe80::1", true, nil)
+	if err := p.CheckHost(context.Background(), "fe80::1%eth0"); err != nil {
+		t.Errorf("an address listed explicitly is allowed with or without its zone: %v", err)
+	}
+	if err := p.CheckHost(context.Background(), "fe80::2%eth0"); err == nil {
+		t.Error("another link-local address must stay blocked")
+	}
+	if err := p.CheckAddr("fe80::2", netip.MustParseAddr("fe80::2%eth0")); err == nil {
+		t.Error("CheckAddr must see through the zone")
+	}
 }

@@ -1,0 +1,7 @@
+# Used by GoReleaser (see .goreleaser.yaml): the binary is already built for the image's platform.
+FROM gcr.io/distroless/static:nonroot
+COPY observe-private-agent /usr/local/bin/observe-private-agent
+ENV OBSERVE_STATE_DIR=/var/lib/observe-private-agent
+VOLUME /var/lib/observe-private-agent
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/observe-private-agent"]

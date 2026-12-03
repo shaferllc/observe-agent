@@ -126,7 +126,7 @@ func TestAgentSendsTheVersionAsIfNoneMatch(t *testing.T) {
 	f := newFakeObserve(t)
 	stop := runAgent(t, testAgent(t, f, t.TempDir(), "obe_enroll_good"))
 	defer stop()
-	waitFor(t, "a conditional poll", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.lastETag == "v1" })
+	waitFor(t, "a conditional poll", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.lastETag == `"v1"` })
 }
 
 func TestAgentExitsWhenTheCredentialIsRevoked(t *testing.T) {
@@ -135,7 +135,7 @@ func TestAgentExitsWhenTheCredentialIsRevoked(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- a.Run(context.Background()) }()
 	waitFor(t, "enrollment", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.assignCalls >= 1 })
-	f.set(func() { f.assignStatus = http.StatusUnauthorized })
+	f.set(func() { f.credential = "oba_revoked" })
 	select {
 	case err := <-done:
 		if !errors.Is(err, ErrRevoked) {
@@ -150,7 +150,7 @@ func TestEnrollmentRefusalIsFatal(t *testing.T) {
 	f := newFakeObserve(t)
 	a := testAgent(t, f, t.TempDir(), "obe_enroll_spent")
 	err := a.Run(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "enrollment was refused") {
+	if err == nil || !strings.Contains(err.Error(), "invalid_token") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -174,7 +174,11 @@ func TestPlanRefusalPausesChecksButKeepsTheCredential(t *testing.T) {
 	stop := runAgent(t, a)
 	waitFor(t, "a check", func() bool { return hits.Load() >= 1 })
 
-	f.set(func() { f.assignStatus = http.StatusForbidden; f.assignments["version"] = "v2" })
+	f.set(func() {
+		f.assignStatus = http.StatusForbidden
+		f.errorCode = "suspended"
+		f.assignments["version"] = "v2"
+	})
 	waitFor(t, "the scheduler to empty", func() bool { return a.Sched.Len() == 0 })
 	if err := stop(); err != nil {
 		t.Fatal(err)

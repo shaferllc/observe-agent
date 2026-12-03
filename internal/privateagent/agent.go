@@ -29,6 +29,8 @@ const (
 	defaultConcurrent = 20
 	defaultRotateAge  = 30 * 24 * time.Hour
 	defaultTick       = 500 * time.Millisecond
+	signatureRetry    = 5 * time.Minute
+	rotateRetry       = time.Minute
 	finalFlushTimeout = 5 * time.Second
 )
 
@@ -49,12 +51,16 @@ type Agent struct {
 	Concurrency int
 	PlanBackoff time.Duration
 	RotateEvery time.Duration
-	TickEvery   time.Duration
+	// RotateRetryEvery is how long a failed rotation waits before it is tried again (a minute unless a test shortens it).
+	RotateRetryEvery time.Duration
+	TickEvery        time.Duration
 	// PollEvery overrides the interval Observe asks for.
 	PollEvery time.Duration
 
 	mu            sync.Mutex
 	cred          *Credential
+	rotateHold    time.Time
+	rotatePending bool
 	etag          string
 	pollInterval  time.Duration
 	confirm       Confirm
@@ -104,6 +110,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.Client.SetIdentity(key, "")
 	if cred == nil {
 		if cred, err = a.enroll(ctx, key); err != nil {
 			return err
@@ -117,6 +124,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.Sender.Info = a.info()
 	a.Sender.SpoolPath = a.State.path(spoolFile)
 	a.Sender.Log = a.Log
+	revoked := make(chan error, 1)
 	if n, err := a.Sender.LoadSpool(); err != nil {
 		a.logf("could not read the result spool: %v", err)
 	} else if n > 0 {
@@ -125,6 +133,13 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	a.Sender.OnRevoked = func(err error) {
+		select {
+		case revoked <- fmt.Errorf("%w (%v)", ErrRevoked, err):
+		default:
+		}
+		cancel()
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); a.Sender.Run(runCtx) }()
@@ -132,6 +147,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	go func() { defer wg.Done(); runner.loop(runCtx) }()
 
 	pollErr := a.pollLoop(runCtx)
+	select {
+	case err := <-revoked:
+		pollErr = err
+	default:
+	}
 	cancel()
 	runner.wait()
 	wg.Wait()
@@ -179,11 +199,18 @@ func (a *Agent) enroll(ctx context.Context, key []byte) (*Credential, error) {
 			a.logf("enrolled as agent %s", resp.AgentID)
 			return &cred, nil
 		}
-		switch status := statusOf(err); status {
-		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusGone, http.StatusUnprocessableEntity:
-			return nil, fmt.Errorf("enrollment was refused (the token may be spent, expired or wrong, or the plan does not allow private agents): %w", err)
-		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-			wait = orDefault(retryAfterOf(err), transport.DefaultRetryAfter)
+		var api *APIError
+		if errors.As(err, &api) {
+			switch {
+			case api.Status == http.StatusTooManyRequests || api.Status == http.StatusServiceUnavailable || api.Status == http.StatusNotFound:
+				// Rate limited, Observe mid-deploy, or the feature switched off on the server: the token is untouched.
+				wait = orDefault(api.RetryAfter, transport.DefaultRetryAfter)
+			case api.Status == http.StatusForbidden:
+				wait = a.planBackoff()
+				a.logf("Observe refused to enroll this agent (%s): %v", api.Code, err)
+			default:
+				return nil, fmt.Errorf("%s: %w", enrollRefusal(api), err)
+			}
 		}
 		a.logf("could not enroll, retrying in %s: %v", wait.Round(time.Second), err)
 		if !sleep(ctx, wait) {
@@ -193,6 +220,23 @@ func (a *Agent) enroll(ctx context.Context, key []byte) (*Credential, error) {
 			wait *= 2
 		}
 	}
+}
+
+// enrollRefusal explains a refused enrollment, which the agent does not retry.
+func enrollRefusal(api *APIError) string {
+	switch api.Code {
+	case "token_used":
+		return "enrollment refused: the enroll token was already used (use Reset enrollment in Observe for a new one)"
+	case "token_expired":
+		return "enrollment refused: the enroll token has expired (use Reset enrollment in Observe for a new one)"
+	case "invalid_token":
+		return "enrollment refused: Observe does not know this enroll token, or the agent was revoked"
+	case "timestamp":
+		return "enrollment refused: this machine's clock is more than five minutes off Observe's (fix the clock and start again)"
+	case "validation", "public_key":
+		return "enrollment refused: Observe did not accept the enroll request"
+	}
+	return "enrollment was refused"
 }
 
 func retryAfterOf(err error) time.Duration {
@@ -260,7 +304,9 @@ func (a *Agent) poll(ctx context.Context) (time.Duration, error) {
 		a.renewLease(a.leaseSeconds, a.strictLease)
 		wait := a.pollWait()
 		a.mu.Unlock()
-		a.maybeRotate(ctx, false)
+		if err := a.maybeRotate(ctx, false); err != nil {
+			return 0, err
+		}
 		return wait, nil
 	}
 
@@ -272,7 +318,7 @@ func (a *Agent) poll(ctx context.Context) (time.Duration, error) {
 	}
 
 	a.mu.Lock()
-	a.etag = got.Version
+	a.etag = got.ETag
 	a.confirm = got.Confirm
 	a.renewLease(got.LeaseSeconds, got.StrictLease)
 	if got.PollSeconds > 0 {
@@ -287,7 +333,9 @@ func (a *Agent) poll(ctx context.Context) (time.Duration, error) {
 	if newer {
 		a.logf("a newer agent is available: %s (running %s)", got.LatestAgentVersion, a.Version)
 	}
-	a.maybeRotate(ctx, got.Rotate)
+	if err := a.maybeRotate(ctx, got.Rotate); err != nil {
+		return 0, err
+	}
 	return wait, nil
 }
 
@@ -368,27 +416,49 @@ func (a *Agent) pollFailed(ctx context.Context, err error) (time.Duration, error
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
+	if isRevoked(err) {
+		return 0, fmt.Errorf("%w (%v)", ErrRevoked, err)
+	}
 	var api *APIError
 	if errors.As(err, &api) {
 		switch {
 		case api.Status == http.StatusUnauthorized:
-			return 0, fmt.Errorf("%w (%v)", ErrRevoked, err)
+			return a.signingRefused(api), nil
 		case api.Status == http.StatusForbidden:
-			// The plan no longer includes private agents: stop checking, keep the credential, look again later.
+			// Suspended, or the plan no longer includes private agents: stop checking, keep the credential, look
+			// again later.
 			a.Sched.Clear()
 			a.mu.Lock()
 			a.etag = ""
 			a.mu.Unlock()
-			a.logFailure(fmt.Sprintf("Observe says this account's plan does not allow private agents; checking paused, trying again in %s: %v", a.planBackoff().Round(time.Minute), err))
+			a.logFailure(fmt.Sprintf("Observe refuses this agent (%s); checking paused, trying again in %s: %v", api.Code, a.planBackoff().Round(time.Minute), err))
 			return a.planBackoff(), nil
-		case api.Status == http.StatusTooManyRequests || api.Status == http.StatusServiceUnavailable:
+		case api.Status == http.StatusTooManyRequests || api.Status == http.StatusServiceUnavailable || api.Status == http.StatusNotFound:
+			// 404 is the feature switched off on the server: keep the state and ask again later.
 			wait := orDefault(api.RetryAfter, transport.DefaultRetryAfter)
-			a.logFailure(fmt.Sprintf("Observe asked the agent to slow down (%v); polling again in %s", err, wait.Round(time.Second)))
+			a.logFailure(fmt.Sprintf("Observe asked the agent to wait (%v); polling again in %s", err, wait.Round(time.Second)))
 			return wait, nil
 		}
 	}
 	a.logFailure(fmt.Sprintf("could not fetch assignments, keeping the current ones: %v", err))
 	return failedPollRetry, nil
+}
+
+// signingRefused is the wait after a 401 that is not "unauthorized": the request was refused, the credential was not.
+func (a *Agent) signingRefused(api *APIError) time.Duration {
+	switch api.Code {
+	case "timestamp":
+		a.logFailure("this machine's clock is more than five minutes off Observe's: sync it (NTP); trying again soon")
+		return failedPollRetry
+	case "replay":
+		a.logFailure("Observe saw a request nonce twice; trying again")
+		return minPoll
+	case "signature", "signature_missing":
+		a.logFailure(fmt.Sprintf("Observe cannot verify this agent's signatures (%s). If the key in %s is not the one Observe has, use Reset enrollment and start the agent with the new enroll token", api.Code, a.State.Dir))
+		return signatureRetry
+	}
+	a.logFailure(fmt.Sprintf("Observe refused the request: %v", api))
+	return signatureRetry
 }
 
 func (a *Agent) planBackoff() time.Duration {
@@ -409,21 +479,37 @@ func (a *Agent) logFailure(message string) {
 	}
 }
 
-// maybeRotate swaps the credential when Observe asks (rotate: true) or it is older than RotateEvery.
-func (a *Agent) maybeRotate(ctx context.Context, asked bool) {
+// maybeRotate swaps the credential when Observe asks (rotate: true) or it is older than RotateEvery. A failure is
+// retried later (the old credential keeps working, and asking again after a lost answer is allowed); only a
+// credential Observe no longer knows is an error that ends the agent.
+func (a *Agent) maybeRotate(ctx context.Context, asked bool) error {
 	every := a.RotateEvery
 	if every <= 0 {
 		every = defaultRotateAge
 	}
+	// An asked-for rotation that failed stays due: a 304 poll does not repeat the request.
+	asked = asked || a.rotatePending
 	if !asked && a.now().Sub(a.cred.IssuedAt) < every {
-		return
+		return nil
+	}
+	if a.now().Before(a.rotateHold) {
+		return nil
 	}
 	resp, err := a.Client.Rotate(ctx)
 	if err != nil {
-		if ctx.Err() == nil {
-			a.logf("could not rotate the credential, will try again: %v", err)
+		if isRevoked(err) {
+			return fmt.Errorf("%w (%v)", ErrRevoked, err)
 		}
-		return
+		a.rotatePending = asked
+		if ctx.Err() == nil {
+			hold := orDefault(a.RotateRetryEvery, rotateRetry)
+			if wait := retryAfterOf(err); wait > hold {
+				hold = wait
+			}
+			a.rotateHold = a.now().Add(hold)
+			a.logf("could not rotate the credential, trying again in %s: %v", hold.Round(time.Second), err)
+		}
+		return nil
 	}
 	next := Credential{AgentID: a.cred.AgentID, Credential: resp.Credential, IssuedAt: a.now().UTC()}
 	if err := a.State.SaveCredential(next); err != nil {
@@ -433,7 +519,18 @@ func (a *Agent) maybeRotate(ctx context.Context, asked bool) {
 	key, _ := a.Client.identity()
 	a.Client.SetIdentity(key, next.Credential)
 	a.cred = &next
-	a.logf("credential rotated")
+	a.rotateHold, a.rotatePending = time.Time{}, false
+	a.logf("credential rotated (now %s…)", credentialPrefix(next.Credential))
+	return nil
+}
+
+// credentialPrefix is the first 12 characters of a credential, which Observe shows too: enough to match a log line
+// to an agent, not enough to use it.
+func credentialPrefix(credential string) string {
+	if len(credential) > 12 {
+		return credential[:12]
+	}
+	return credential
 }
 
 // checkRunner is the scheduler's driver: it hands due checks to goroutines, a bounded number at a time.

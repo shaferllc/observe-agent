@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -52,6 +53,22 @@ func statusOf(err error) int {
 	return 0
 }
 
+// codeOf is the "error" code of err when it is an APIError, else "".
+func codeOf(err error) string {
+	var api *APIError
+	if errors.As(err, &api) {
+		return api.Code
+	}
+	return ""
+}
+
+// isRevoked reports whether err is Observe saying the credential is unknown, revoked or expired. It is the one 401
+// that is final: the others (clock, nonce, signature) say something about this request.
+func isRevoked(err error) bool {
+	var api *APIError
+	return errors.As(err, &api) && api.Status == http.StatusUnauthorized && api.Code == "unauthorized"
+}
+
 // Client talks to the agent API. It is safe for concurrent use.
 type Client struct {
 	Base      string // https://observe.live/api/private-agent/v1
@@ -89,11 +106,27 @@ func PublicKey(key ed25519.PrivateKey) string {
 	return base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))
 }
 
-// Signature is the X-Observe-Signature value for a request body: "ed25519=" and the base64 signature over
-// "<unix timestamp>\n<hex sha256 of the body>".
-func Signature(key ed25519.PrivateKey, timestamp int64, body []byte) string {
+// NewNonce is a fresh request nonce: 24 random bytes as base64url without padding (32 characters).
+func NewNonce() (string, error) {
+	raw := make([]byte, 24)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// SigningMessage is the five lines the signature covers, joined by newlines without a trailing one: timestamp,
+// nonce, upper-case method, the request path (no query) and the lowercase hex sha256 of the exact body bytes.
+func SigningMessage(timestamp int64, nonce, method, path string, body []byte) string {
 	sum := sha256.Sum256(body)
-	message := strconv.FormatInt(timestamp, 10) + "\n" + hex.EncodeToString(sum[:])
+	return strings.Join([]string{
+		strconv.FormatInt(timestamp, 10), nonce, strings.ToUpper(method), path, hex.EncodeToString(sum[:]),
+	}, "\n")
+}
+
+// Signature is the X-Observe-Signature value: "ed25519=" and the base64 of the signature over SigningMessage.
+func Signature(key ed25519.PrivateKey, timestamp int64, nonce, method, path string, body []byte) string {
+	message := SigningMessage(timestamp, nonce, method, path, body)
 	return "ed25519=" + base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(message)))
 }
 
@@ -107,16 +140,19 @@ type EnrollRequest struct {
 }
 
 type EnrollResponse struct {
-	AgentID     string `json:"agent_id"`
-	Credential  string `json:"credential"`
-	PollSeconds int    `json:"poll_seconds"`
+	AgentID        string `json:"agent_id"`
+	OrganizationID string `json:"organization_id"`
+	Name           string `json:"name"`
+	Credential     string `json:"credential"`
+	PollSeconds    int    `json:"poll_seconds"`
 }
 
-// Enroll trades the one-time enroll token for a credential. It is the only call made without one.
+// Enroll trades the one-time enroll token for a credential. It is the only call made without one: it is signed by
+// the key being registered, which proves the agent holds it.
 func (c *Client) Enroll(ctx context.Context, req EnrollRequest) (EnrollResponse, error) {
 	var out EnrollResponse
 	body, _ := json.Marshal(req)
-	if _, err := c.do(ctx, http.MethodPost, "/enroll", body, false, false, &out); err != nil {
+	if _, err := c.do(ctx, http.MethodPost, "/enroll", body, false, &out); err != nil {
 		return out, err
 	}
 	if out.Credential == "" {
@@ -145,21 +181,29 @@ type Assignments struct {
 	StrictLease bool `json:"strict_lease"`
 	// ConfirmJobs are sibling confirmations (phase 6), not run yet.
 	ConfirmJobs []json.RawMessage `json:"confirm_jobs"`
+
+	// ETag is the ETag header of the answer, to be sent back as it is in If-None-Match (it falls back to Version).
+	ETag string `json:"-"`
 }
 
-// Assignments fetches the assignment list. It returns (nil, nil) for a 304: nothing changed since version.
-func (c *Client) Assignments(ctx context.Context, version string) (*Assignments, error) {
+// Assignments fetches the assignment list. etag is the ETag of the answer the agent holds (empty for none); it
+// returns (nil, nil) for a 304: nothing changed.
+func (c *Client) Assignments(ctx context.Context, etag string) (*Assignments, error) {
 	var out Assignments
 	header := http.Header{}
-	if version != "" {
-		header.Set("If-None-Match", version)
+	if etag != "" {
+		header.Set("If-None-Match", etag)
 	}
-	status, err := c.do(ctx, http.MethodGet, "/assignments", nil, true, false, &out, header)
+	status, answer, err := c.send(ctx, http.MethodGet, "/assignments", nil, true, &out, header)
 	if err != nil {
 		return nil, err
 	}
 	if status == http.StatusNotModified {
 		return nil, nil
+	}
+	out.ETag = answer.Get("ETag")
+	if out.ETag == "" {
+		out.ETag = out.Version
 	}
 	return &out, nil
 }
@@ -191,46 +235,70 @@ func (c *Client) PostResults(ctx context.Context, req ResultsRequest) (ResultsRe
 	if err != nil {
 		return out, err
 	}
-	_, err = c.do(ctx, http.MethodPost, "/results", body, true, true, &out)
+	_, err = c.do(ctx, http.MethodPost, "/results", body, true, &out)
 	return out, err
 }
 
 type RotateResponse struct {
+	AgentID    string `json:"agent_id"`
 	Credential string `json:"credential"`
+	// PreviousCredentialValidUntil is when the credential just replaced stops working (10 minutes on).
+	PreviousCredentialValidUntil string `json:"previous_credential_valid_until"`
 }
 
-// Rotate asks for a new credential, signed with the key Observe has on file.
+// Rotate asks for a new credential (the key stays). A lost answer is harmless: asking again with the old
+// credential, which keeps working for a while, gets another new one.
 func (c *Client) Rotate(ctx context.Context) (RotateResponse, error) {
 	var out RotateResponse
-	_, err := c.do(ctx, http.MethodPost, "/rotate", []byte("{}"), true, true, &out)
+	_, err := c.do(ctx, http.MethodPost, "/rotate", []byte("{}"), true, &out)
 	if err == nil && out.Credential == "" {
 		err = errors.New("Observe's rotate answer carried no credential")
 	}
 	return out, err
 }
 
-// do sends one request. A 2xx or 304 returns its status; anything else is an *APIError (or a network error).
-func (c *Client) do(ctx context.Context, method, path string, body []byte, bearer, signed bool, out any, extra ...http.Header) (int, error) {
+// do sends one request and returns its status. A 2xx or 304 is a success; anything else is an *APIError (or a
+// network error).
+func (c *Client) do(ctx context.Context, method, path string, body []byte, bearer bool, out any, extra ...http.Header) (int, error) {
+	status, _, err := c.send(ctx, method, path, body, bearer, out, extra...)
+	return status, err
+}
+
+// send signs and sends one request, and also returns the response headers. Every request is signed (the signature
+// covers a fresh timestamp and nonce, the method, the path and the body), so a request that Observe reports as a
+// replayed nonce is signed again once with a new one.
+func (c *Client) send(ctx context.Context, method, path string, body []byte, bearer bool, out any, extra ...http.Header) (int, http.Header, error) {
+	status, header, err := c.sendOnce(ctx, method, path, body, bearer, out, extra...)
+	if err != nil && codeOf(err) == "replay" && statusOf(err) == http.StatusUnauthorized {
+		return c.sendOnce(ctx, method, path, body, bearer, out, extra...)
+	}
+	return status, header, err
+}
+
+func (c *Client) sendOnce(ctx context.Context, method, path string, body []byte, bearer bool, out any, extra ...http.Header) (int, http.Header, error) {
 	req, err := transport.NewJSONRequest(method, c.Base+path, body, c.UserAgent)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	req = req.WithContext(ctx)
 	key, credential := c.identity()
+	if key == nil {
+		return 0, nil, errors.New("the agent has no signing key yet")
+	}
 	if bearer {
 		if credential == "" {
-			return 0, errors.New("the agent has no credential yet")
+			return 0, nil, errors.New("the agent has no credential yet")
 		}
 		req.Header.Set("Authorization", "Bearer "+credential)
 	}
-	if signed {
-		if key == nil {
-			return 0, errors.New("the agent has no signing key yet")
-		}
-		timestamp := c.now().Unix()
-		req.Header.Set("X-Observe-Timestamp", strconv.FormatInt(timestamp, 10))
-		req.Header.Set("X-Observe-Signature", Signature(key, timestamp, body))
+	nonce, err := NewNonce()
+	if err != nil {
+		return 0, nil, err
 	}
+	timestamp := c.now().Unix()
+	req.Header.Set("X-Observe-Timestamp", strconv.FormatInt(timestamp, 10))
+	req.Header.Set("X-Observe-Nonce", nonce)
+	req.Header.Set("X-Observe-Signature", Signature(key, timestamp, nonce, method, req.URL.EscapedPath(), body))
 	for _, h := range extra {
 		for name, values := range h {
 			req.Header[name] = values
@@ -239,13 +307,13 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, beare
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	payload, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 
 	if resp.StatusCode == http.StatusNotModified {
-		return resp.StatusCode, nil
+		return resp.StatusCode, resp.Header, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		apiErr := &APIError{Status: resp.StatusCode, RetryAfter: transport.RetryAfter(resp.Header, c.now(), 0)}
@@ -261,12 +329,12 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, beare
 		} else if text := strings.TrimSpace(string(bytes.ToValidUTF8(payload, nil))); len(text) > 0 && len(text) < 200 && !strings.HasPrefix(text, "<") {
 			apiErr.Message = text
 		}
-		return resp.StatusCode, apiErr
+		return resp.StatusCode, resp.Header, apiErr
 	}
 	if out != nil && len(bytes.TrimSpace(payload)) > 0 {
 		if err := json.Unmarshal(payload, out); err != nil {
-			return resp.StatusCode, fmt.Errorf("Observe's answer to %s was not JSON: %w", path, err)
+			return resp.StatusCode, resp.Header, fmt.Errorf("Observe's answer to %s was not JSON: %w", path, err)
 		}
 	}
-	return resp.StatusCode, nil
+	return resp.StatusCode, resp.Header, nil
 }

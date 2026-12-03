@@ -32,6 +32,18 @@ var (
 
 	nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
 	sixToFour   = netip.MustParsePrefix("2002::/16")
+	// IPv4-compatible (::a.b.c.d) and IPv4-translated (::ffff:0:a.b.c.d) addresses carry their IPv4 address in the
+	// last 32 bits.
+	ipv4Compatible = netip.MustParsePrefix("::/96")
+	ipv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96")
+
+	// Translation ranges whose IPv4 address cannot be read off reliably (a local-use NAT64 prefix is network
+	// specific; Teredo obscures it), so they are refused outright while metadata blocking is on, unless the
+	// allowlist names the address. A NAT64 prefix of your own can be allowed the same way.
+	opaqueTranslationPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("64:ff9b:1::/48"),
+		netip.MustParsePrefix("2001::/32"),
+	}
 )
 
 // ResolveError is a host the agent could not resolve, so could not check against the policy. It is a failure to
@@ -81,7 +93,7 @@ func Parse(allow string, blockMetadata bool) (*Policy, error) {
 			}
 		default:
 			if addr, err := netip.ParseAddr(strings.Trim(token, "[]")); err == nil {
-				addr = addr.Unmap()
+				addr = canonical(addr)
 				p.cidrs = append(p.cidrs, netip.PrefixFrom(addr, addr.BitLen()))
 				p.noteExplicit(addr.String())
 				continue
@@ -162,8 +174,19 @@ func (p *Policy) inCIDRs(addr netip.Addr) bool {
 	return false
 }
 
+// canonical is the address with its IPv6 zone dropped and IPv4-mapped form unmapped. A prefix never contains an
+// address that has a zone (fe80::1%eth0 is in no prefix), so every policy decision is made on this form.
+func canonical(addr netip.Addr) netip.Addr {
+	return addr.WithZone("").Unmap()
+}
+
 func isMetadataAddr(addr netip.Addr) bool {
-	addr = addr.Unmap()
+	addr = canonical(addr)
+	for _, prefix := range opaqueTranslationPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
 	if embedded, ok := embeddedIPv4(addr); ok {
 		addr = embedded
 	}
@@ -180,8 +203,8 @@ func isMetadataAddr(addr netip.Addr) bool {
 	return false
 }
 
-// embeddedIPv4 is the IPv4 address inside a NAT64 (64:ff9b::/96) or 6to4 (2002::/16) IPv6 address, so those
-// spellings of a metadata address are caught too.
+// embeddedIPv4 is the IPv4 address inside a NAT64 (64:ff9b::/96), 6to4 (2002::/16), IPv4-compatible (::/96) or
+// IPv4-translated (::ffff:0:0:0/96) IPv6 address, so those spellings of a metadata address are caught too.
 func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	if !addr.Is6() {
 		return netip.Addr{}, false
@@ -192,13 +215,15 @@ func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
 	case sixToFour.Contains(addr):
 		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+	case ipv4Compatible.Contains(addr), ipv4Translated.Contains(addr):
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
 	}
 	return netip.Addr{}, false
 }
 
 // CheckAddr is the verdict for one address a host resolved to (host is what the URL said).
 func (p *Policy) CheckAddr(host string, addr netip.Addr) error {
-	addr = addr.Unmap()
+	addr = canonical(addr)
 	if p.blockMetadata && isMetadataAddr(addr) && !p.metadataAllowed[addr.String()] {
 		return fmt.Errorf("%s is a cloud metadata address, blocked by the agent (set OBSERVE_BLOCK_METADATA=false or list the address in OBSERVE_ALLOW_TARGETS to allow it)", addr)
 	}

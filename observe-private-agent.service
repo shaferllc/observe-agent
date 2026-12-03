@@ -1,0 +1,28 @@
+[Unit]
+Description=Observe private agent (runs monitors from inside your network)
+Documentation=https://observe.live/docs/private-agents
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/observe-private-agent.env
+ExecStart=/usr/local/bin/observe-private-agent
+Restart=always
+RestartSec=10
+# Exit status 3 means Observe revoked this agent: do not restart-loop against a dead credential.
+RestartPreventExitStatus=3
+DynamicUser=yes
+StateDirectory=observe-private-agent
+Environment=OBSERVE_STATE_DIR=/var/lib/observe-private-agent
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

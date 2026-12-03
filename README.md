@@ -89,14 +89,50 @@ Then turn off the server's heartbeat in Observe, or delete the server, so the to
 - The install script checks the binary against `checksums.txt` from the same release. That catches a corrupted or truncated download, but not a compromised release, since both files come from the same place. If that matters to you, build from source (`go build`) and compare.
 - To report a security issue, email support@observe.live (see [observe.live/security](https://observe.live/security)) rather than opening a public issue.
 
+## Private agent
+
+`observe-private-agent` is a second binary in this module. It runs your Observe HTTP monitors from inside your network (an internal service, a staging host, anything Observe's own servers cannot reach). It polls Observe over outbound HTTPS, runs the checks it is assigned on its own schedule, and posts signed results. It opens no ports.
+
+Install it from **Settings → Agents** in Observe, which shows the commands with a one-time enroll token. They look like this:
+
+```sh
+# Docker (keep the volume: it holds the agent's credential)
+docker run -d --name observe-agent --restart unless-stopped \
+  -v observe-agent:/var/lib/observe-private-agent \
+  -e OBSERVE_ENROLL_TOKEN=obe_enroll_… \
+  ghcr.io/shaferllc/observe-private-agent:1
+
+# Linux (systemd) or macOS (launchd)
+curl -fsSL https://observe.live/agent/private/install.sh | sudo sh -s -- --enroll obe_enroll_…
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `OBSERVE_ENROLL_TOKEN` | The one-time token from Observe. Only needed for the first start; it is spent once the agent has enrolled. |
+| `OBSERVE_URL` | Observe's address. Defaults to `https://observe.live`. Plain `http` is accepted only for localhost. |
+| `OBSERVE_STATE_DIR` | Where the Ed25519 key, the credential and the result spool live (mode 0600). Default `/var/lib/observe-private-agent`. Must persist across restarts. |
+| `OBSERVE_ALLOW_TARGETS` | Optional allowlist: CIDRs, IPs and host globs (`10.0.0.0/8, *.corp.example.com`), separated by commas or spaces. When set, the agent refuses everything else. `*` stays within one DNS label. |
+| `OBSERVE_BLOCK_METADATA` | `true` by default: refuse cloud metadata addresses (the link-local range `169.254.0.0/16` and `fe80::/10`, `fd00:ec2::254`, and the usual names). List an address in `OBSERVE_ALLOW_TARGETS` to allow it. |
+| `OBSERVE_CAPTURE_BODY` | `true` by default: send a response snippet and headers with a failing result. Set `false` to send neither. |
+| `OBSERVE_CA_FILE` | An extra PEM bundle of certificate authorities, for Observe behind a TLS-inspecting proxy and for targets with a private CA. |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | The usual proxy variables, used both to reach Observe and for the checks. |
+
+Flags: `-version`, `-check-config` (validates the settings, the state directory and the connection to Observe, and exits), and `-once <monitor_id>` (runs one assigned check, prints the result as JSON and posts nothing).
+
+The allowlist and the metadata block are enforced in the agent, so they hold even if someone controls the Observe account or the Observe server. With a proxy configured, the agent connects to the proxy and the proxy resolves the target again itself, so a name that changes its answer between the agent's lookup and the proxy's is not caught. To enforce the policy strictly, put the monitored hosts in `NO_PROXY`. A name the agent cannot resolve is refused rather than handed to the proxy.
+
+If Observe is unreachable the agent keeps running its checks and buffers up to a day of results, on disk too, and replays them when it can. It exits with status 3 if Observe says its credential was revoked.
+
 ## Building
 
 ```sh
 go test ./...
 go build -o observe-agent ./cmd/observe-agent
+go build -o observe-private-agent ./cmd/observe-private-agent
+docker buildx build --platform linux/amd64,linux/arm64 -t observe-private-agent .   # the private agent image
 ```
 
-Releases are built with [GoReleaser](https://goreleaser.com) (`.goreleaser.yaml`): static Linux binaries for amd64 and arm64, plus `checksums.txt`.
+Releases are built with [GoReleaser](https://goreleaser.com) (`.goreleaser.yaml`): static Linux binaries for amd64 and arm64 (and macOS for the private agent), the private agent's multi-arch image, plus `checksums.txt`.
 
 This repository is a read-only mirror of the agent in the Observe monorepo, where it is developed. Issues are welcome; a pull request here gets applied in the monorepo and synced back, so it is closed rather than merged.
 

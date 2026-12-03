@@ -36,6 +36,8 @@ type Sender struct {
 	Log       *log.Logger
 	SpoolPath string
 	Now       func() time.Time
+	// OnRevoked is called when Observe says the credential is revoked or unknown. The batch is kept.
+	OnRevoked func(error)
 	// Interval is how often the buffer is flushed (FlushEvery unless a test shortens it).
 	Interval time.Duration
 
@@ -252,11 +254,25 @@ func (s *Sender) settle(sent int, err error) bool {
 		case api.Status == http.StatusTooManyRequests || api.Status == http.StatusServiceUnavailable:
 			hold = orDefault(api.RetryAfter, transport.DefaultRetryAfter)
 		case api.Status == http.StatusUnauthorized:
-			// A bad or stale signature is a 401 too; whether the credential itself is dead is the poll's call.
-			hold = 60 * time.Second
-			reason += " (the signature was refused: is this machine's clock right? A revoked agent finds out at the next poll)"
+			switch api.Code {
+			case "unauthorized":
+				if s.OnRevoked != nil {
+					s.OnRevoked(err)
+				}
+				hold = 5 * time.Minute
+			case "timestamp":
+				hold = 60 * time.Second
+				reason += " (this machine's clock is off by more than five minutes: sync it)"
+			case "replay":
+				hold = 5 * time.Second
+			default:
+				hold = 5 * time.Minute
+				reason += " (Observe cannot verify the agent's signature: Reset enrollment may be needed)"
+			}
 		case api.Status == http.StatusForbidden:
 			hold = planBackoff
+		case api.Status == http.StatusNotFound:
+			hold = orDefault(api.RetryAfter, transport.DefaultRetryAfter) // the feature is off on the server for now
 		case api.Status == http.StatusBadRequest || api.Status == http.StatusRequestEntityTooLarge || api.Status == http.StatusUnprocessableEntity:
 			drop = true
 		case api.Status >= 500:

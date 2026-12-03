@@ -1,6 +1,7 @@
-# Static Linux binaries plus checksums.txt, published as a GitHub release. install.sh downloads
+# Static binaries plus checksums.txt, published as a GitHub release. install.sh downloads
 # observe-agent_linux_<arch> and checksums.txt from OBSERVE_AGENT_DOWNLOAD_URL (default: this repo's latest release),
-# so keep these names in step with it.
+# and install-private-agent.sh downloads observe-private-agent_<os>_<arch> from the same place, so keep these names
+# in step with both. The private agent's container image is published to ghcr.io from the same release.
 version: 2
 project_name: observe-agent
 
@@ -13,10 +14,60 @@ builds:
     goarch: [amd64, arm64]
     flags: [-trimpath]
     ldflags: ["-s -w -X main.version={{ .Version }}"]
+  - id: observe-private-agent
+    main: ./cmd/observe-private-agent
+    binary: observe-private-agent
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Version }}"]
 
 archives:
-  - formats: [binary]
+  - id: observe-agent
+    ids: [observe-agent]
+    formats: [binary]
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+  - id: observe-private-agent
+    ids: [observe-private-agent]
+    formats: [binary]
+    name_template: "observe-private-agent_{{ .Os }}_{{ .Arch }}"
+
+# One image per architecture from the prebuilt binary (Dockerfile.release), joined by the manifests below into
+# :<version>, :<major> and :latest. Dockerfile builds the same image from source for local use.
+dockers:
+  - id: observe-private-agent-amd64
+    ids: [observe-private-agent]
+    goos: linux
+    goarch: amd64
+    dockerfile: Dockerfile.release
+    use: buildx
+    build_flag_templates: ["--platform=linux/amd64"]
+    image_templates:
+      - "ghcr.io/shaferllc/observe-private-agent:{{ .Version }}-amd64"
+  - id: observe-private-agent-arm64
+    ids: [observe-private-agent]
+    goos: linux
+    goarch: arm64
+    dockerfile: Dockerfile.release
+    use: buildx
+    build_flag_templates: ["--platform=linux/arm64"]
+    image_templates:
+      - "ghcr.io/shaferllc/observe-private-agent:{{ .Version }}-arm64"
+
+docker_manifests:
+  - name_template: "ghcr.io/shaferllc/observe-private-agent:{{ .Version }}"
+    image_templates:
+      - "ghcr.io/shaferllc/observe-private-agent:{{ .Version }}-amd64"
+      - "ghcr.io/shaferllc/observe-private-agent:{{ .Version }}-arm64"
+  - name_template: "ghcr.io/shaferllc/observe-private-agent:{{ .Major }}"
+    image_templates:
+      - "ghcr.io/shaferllc/observe-private-agent:{{ .Version }}-amd64"
+      - "ghcr.io/shaferllc/observe-private-agent:{{ .Version }}-arm64"
+  - name_template: "ghcr.io/shaferllc/observe-private-agent:latest"
+    image_templates:
+      - "ghcr.io/shaferllc/observe-private-agent:{{ .Version }}-amd64"
+      - "ghcr.io/shaferllc/observe-private-agent:{{ .Version }}-arm64"
 
 checksum:
   name_template: checksums.txt

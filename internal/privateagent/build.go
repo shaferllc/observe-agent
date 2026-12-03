@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"runtime"
 	"time"
 
 	"github.com/shaferllc/observe-agent/internal/httpcheck"
@@ -55,7 +56,7 @@ func New(cfg Config, version string, logger *log.Logger) (*Agent, error) {
 		return nil, err
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	agentUA := transport.UserAgent(ProductName, version)
+	agentUA := transport.UserAgent(ProductName, version) + " (" + runtime.GOOS + "; " + runtime.GOARCH + ")"
 	return &Agent{
 		Cfg:     cfg,
 		State:   State{Dir: cfg.StateDir},
