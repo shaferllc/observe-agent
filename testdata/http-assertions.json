@@ -1,0 +1,1422 @@
+{
+ "description": "Shared by the Go agent (internal/httpcheck) and Pest (tests/Feature/PrivateAgentAssertionVectorsTest.php). Each verify case runs UptimeCheckRules::verify with these inputs and must give exactly 'error' (null = every rule passes). Header values are lists as Guzzle gives them. Change a case here and both sides must agree.",
+ "verify": [
+  {
+   "name": "no rules always pass",
+   "body": "anything",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "check string present",
+   "body": "<h1>Welcome</h1>",
+   "headers": {},
+   "check_string": "Welcome",
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "check string is case sensitive",
+   "body": "<h1>welcome</h1>",
+   "headers": {},
+   "check_string": "Welcome",
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [],
+   "error": "Check string not found in response body"
+  },
+  {
+   "name": "check string missing",
+   "body": "nope",
+   "headers": {},
+   "check_string": "Welcome",
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [],
+   "error": "Check string not found in response body"
+  },
+  {
+   "name": "empty check string is ignored",
+   "body": "nope",
+   "headers": {},
+   "check_string": "",
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "absent string present fails",
+   "body": "Fatal error: boom",
+   "headers": {},
+   "check_string": null,
+   "absent_string": "Fatal error",
+   "json_assertions": [],
+   "header_patterns": [],
+   "error": "Forbidden string found in response body: Fatal error"
+  },
+  {
+   "name": "absent string missing passes",
+   "body": "all good",
+   "headers": {},
+   "check_string": null,
+   "absent_string": "Fatal error",
+   "json_assertions": [],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "check string is judged before absent string",
+   "body": "Fatal error",
+   "headers": {},
+   "check_string": "Welcome",
+   "absent_string": "Fatal error",
+   "json_assertions": [],
+   "header_patterns": [],
+   "error": "Check string not found in response body"
+  },
+  {
+   "name": "absent string is judged before json",
+   "body": "{\"ok\":false}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": "false",
+   "json_assertions": [
+    {
+     "path": "ok",
+     "expected": true
+    }
+   ],
+   "header_patterns": [],
+   "error": "Forbidden string found in response body: false"
+  },
+  {
+   "name": "json is judged before header patterns",
+   "body": "{\"ok\":false}",
+   "headers": {
+    "Server": [
+     "nginx"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "ok",
+     "expected": true
+    }
+   ],
+   "header_patterns": [
+    {
+     "header": "Server",
+     "pattern": "apache"
+    }
+   ],
+   "error": "JSON assertion failed at \"ok\" (expected \"true\")"
+  },
+  {
+   "name": "json top level key",
+   "body": "{\"status\":\"ok\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "status",
+     "expected": "ok"
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json mismatch message",
+   "body": "{\"status\":\"degraded\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "status",
+     "expected": "ok"
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"status\" (expected \"ok\")"
+  },
+  {
+   "name": "json nested path",
+   "body": "{\"data\":{\"db\":{\"up\":true}}}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "data.db.up",
+     "expected": true
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json list index",
+   "body": "{\"items\":[{\"id\":7},{\"id\":9}]}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "items.1.id",
+     "expected": 9
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json list index out of range",
+   "body": "{\"items\":[1]}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "items.3",
+     "expected": 1
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"items.3\" (expected \"1\")"
+  },
+  {
+   "name": "json leading zero index is not an index",
+   "body": "{\"items\":[1,2]}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "items.01",
+     "expected": 1
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"items.01\" (expected \"1\")"
+  },
+  {
+   "name": "json object with numeric key",
+   "body": "{\"0\":\"zero\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "0",
+     "expected": "zero"
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json missing path fails",
+   "body": "{\"a\":1}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "b",
+     "expected": 1
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"b\" (expected \"1\")"
+  },
+  {
+   "name": "json missing path equals null expected",
+   "body": "{\"a\":1}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "b",
+     "expected": null
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json missing path equals empty string",
+   "body": "{\"a\":1}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "b",
+     "expected": ""
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json null value equals empty string",
+   "body": "{\"a\":null}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": ""
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json zero is not null",
+   "body": "{\"a\":0}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": null
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"a\" (expected \"null\")"
+  },
+  {
+   "name": "json int against numeric string",
+   "body": "{\"count\":5}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "count",
+     "expected": "5"
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json numeric string against int",
+   "body": "{\"count\":\"5\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "count",
+     "expected": 5
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json float against int",
+   "body": "{\"count\":5.0}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "count",
+     "expected": 5
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json numeric strings compare as numbers",
+   "body": "{\"v\":\"1.0\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "v",
+     "expected": "1"
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json exponent strings compare as numbers",
+   "body": "{\"v\":\"1e2\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "v",
+     "expected": 100
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json padded numeric string is numeric",
+   "body": "{\"v\":\" 12 \"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "v",
+     "expected": 12
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json non-numeric strings compare as text",
+   "body": "{\"v\":\"12abc\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "v",
+     "expected": "12"
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"v\" (expected \"12\")"
+  },
+  {
+   "name": "json bool against string true",
+   "body": "{\"up\":\"true\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": true
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json bool against yes",
+   "body": "{\"up\":\"yes\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": true
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json bool against on",
+   "body": "{\"up\":\"ON\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": true
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json bool against 1",
+   "body": "{\"up\":1}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": true
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json bool against 2 is false",
+   "body": "{\"up\":2}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": true
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"up\" (expected \"true\")"
+  },
+  {
+   "name": "json false against 0",
+   "body": "{\"up\":0}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": false
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json false against string false",
+   "body": "{\"up\":\"false\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": false
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json false against missing path",
+   "body": "{}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": false
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json true expected against string 0",
+   "body": "{\"up\":\"0\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": true
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"up\" (expected \"true\")"
+  },
+  {
+   "name": "json string expected 'true' against bool true",
+   "body": "{\"up\":true}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": "true"
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json false message",
+   "body": "{\"up\":true}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "up",
+     "expected": false
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"up\" (expected \"false\")"
+  },
+  {
+   "name": "json first element",
+   "body": "{\"items\":[\"a\",\"b\",\"c\"]}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "items.{first}",
+     "expected": "a"
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json last element",
+   "body": "{\"items\":[\"a\",\"b\",\"c\"]}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "items.{last}",
+     "expected": "c"
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json wildcard gives a list that equals an expected list",
+   "body": "{\"items\":[{\"id\":1},{\"id\":2}]}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "items.*.id",
+     "expected": [
+      1,
+      2
+     ]
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json wildcard list message uses json_encode",
+   "body": "{\"items\":[{\"id\":1},{\"id\":2}]}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "items.*.id",
+     "expected": [
+      1,
+      3
+     ]
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"items.*.id\" (expected \"[1,3]\")"
+  },
+  {
+   "name": "json wildcard on a scalar is null",
+   "body": "{\"items\":\"x\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "items.*",
+     "expected": null
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json double wildcard collapses",
+   "body": "{\"a\":[{\"b\":[1,2]},{\"b\":[3]}]}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a.*.b.*",
+     "expected": [
+      1,
+      2,
+      3
+     ]
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json escaped wildcard is a literal key",
+   "body": "{\"*\":\"star\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "\\*",
+     "expected": "star"
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json object expected equals object",
+   "body": "{\"o\":{\"a\":1,\"b\":\"x\"}}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "o",
+     "expected": {
+      "a": 1,
+      "b": "x"
+     }
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json object key order matters",
+   "body": "{\"o\":{\"b\":\"x\",\"a\":1}}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "o",
+     "expected": {
+      "a": 1,
+      "b": "x"
+     }
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"o\" (expected \"{\"a\":1,\"b\":\"x\"}\")"
+  },
+  {
+   "name": "json int is not float inside arrays",
+   "body": "{\"o\":[1]}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "o",
+     "expected": [
+      1.0
+     ]
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"o\" (expected \"[1]\")"
+  },
+  {
+   "name": "json array against scalar",
+   "body": "{\"o\":[1]}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "o",
+     "expected": "1"
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"o\" (expected \"1\")"
+  },
+  {
+   "name": "json expected message escapes slashes and unicode",
+   "body": "{\"u\":\"x\"}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "u",
+     "expected": [
+      "a/b",
+      "é",
+      "😀"
+     ]
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"u\" (expected \"[\"a\\/b\",\"\\u00e9\",\"\\ud83d\\ude00\"]\")"
+  },
+  {
+   "name": "json float expected message",
+   "body": "{\"v\":1}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "v",
+     "expected": 2.5
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"v\" (expected \"2.5\")"
+  },
+  {
+   "name": "json big integer becomes a float",
+   "body": "{\"v\":12345678901234567890}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "v",
+     "expected": 12345678901234567890
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json string key lookup is exact",
+   "body": "{\"A\":1}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": 1
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"a\" (expected \"1\")"
+  },
+  {
+   "name": "json invalid body fails every assertion",
+   "body": "not json",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": 1
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"a\" (expected \"1\")"
+  },
+  {
+   "name": "json invalid body still matches null expected",
+   "body": "{\"a\":",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": null
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json empty body",
+   "body": "",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": 1
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"a\" (expected \"1\")"
+  },
+  {
+   "name": "json scalar body has no paths",
+   "body": "\"text\"",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": null
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json trailing garbage is invalid",
+   "body": "{\"a\":1} x",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": 1
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"a\" (expected \"1\")"
+  },
+  {
+   "name": "json trailing comma is invalid",
+   "body": "{\"a\":1,}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": 1
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"a\" (expected \"1\")"
+  },
+  {
+   "name": "json whitespace around the document is fine",
+   "body": " \n{\"a\":1}\n ",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": 1
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json duplicate keys keep the last value",
+   "body": "{\"a\":1,\"a\":2}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": 2
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json first failing assertion wins",
+   "body": "{\"a\":1,\"b\":2}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a",
+     "expected": 1
+    },
+    {
+     "path": "b",
+     "expected": 3
+    },
+    {
+     "path": "a",
+     "expected": 9
+    }
+   ],
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"b\" (expected \"3\")"
+  },
+  {
+   "name": "json malformed entries are skipped",
+   "body": "{\"a\":1}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    "a",
+    {
+     "expected": 2
+    },
+    {
+     "path": "",
+     "expected": 2
+    },
+    {
+     "path": 5,
+     "expected": 2
+    },
+    [
+     "path"
+    ],
+    {
+     "path": "a",
+     "expected": 1
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json assertion without expected means null",
+   "body": "{\"a\":null}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [
+    {
+     "path": "a"
+    }
+   ],
+   "header_patterns": [],
+   "error": null
+  },
+  {
+   "name": "json assertions as an object are walked in order",
+   "body": "{\"a\":1}",
+   "headers": {},
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": {
+    "x": {
+     "path": "a",
+     "expected": 1
+    },
+    "y": {
+     "path": "a",
+     "expected": 2
+    }
+   },
+   "header_patterns": [],
+   "error": "JSON assertion failed at \"a\" (expected \"2\")"
+  },
+  {
+   "name": "header match is case insensitive on the name",
+   "body": "",
+   "headers": {
+    "content-type": [
+     "application/json; charset=utf-8"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "Content-Type",
+     "pattern": "application/json"
+    }
+   ],
+   "error": null
+  },
+  {
+   "name": "header regex",
+   "body": "",
+   "headers": {
+    "Server": [
+     "nginx/1.25.3"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "Server",
+     "pattern": "^nginx/1\\.2\\d"
+    }
+   ],
+   "error": null
+  },
+  {
+   "name": "header regex is case insensitive",
+   "body": "",
+   "headers": {
+    "Server": [
+     "NGINX"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "Server",
+     "pattern": "^nginx$"
+    }
+   ],
+   "error": null
+  },
+  {
+   "name": "header regex miss falls back to substring",
+   "body": "",
+   "headers": {
+    "X-Version": [
+     "build (v2)"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "X-Version",
+     "pattern": "(v2)"
+    }
+   ],
+   "error": null
+  },
+  {
+   "name": "header pattern with a slash",
+   "body": "",
+   "headers": {
+    "Content-Type": [
+     "text/html"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "Content-Type",
+     "pattern": "^text/html$"
+    }
+   ],
+   "error": null
+  },
+  {
+   "name": "header invalid regex falls back to substring",
+   "body": "",
+   "headers": {
+    "X-Tag": [
+     "a(b"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "X-Tag",
+     "pattern": "a(b"
+    }
+   ],
+   "error": null
+  },
+  {
+   "name": "header invalid regex without substring fails",
+   "body": "",
+   "headers": {
+    "X-Tag": [
+     "ab"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "X-Tag",
+     "pattern": "a(b"
+    }
+   ],
+   "error": "Header \"X-Tag\" did not match pattern \"a(b\""
+  },
+  {
+   "name": "header pattern with an escaped slash is invalid and falls back",
+   "body": "",
+   "headers": {
+    "X-Path": [
+     "/a/b"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "X-Path",
+     "pattern": "\\/a\\/b"
+    }
+   ],
+   "error": "Header \"X-Path\" did not match pattern \"\\/a\\/b\""
+  },
+  {
+   "name": "header substring is case insensitive",
+   "body": "",
+   "headers": {
+    "X-Tag": [
+     "Hello World"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "X-Tag",
+     "pattern": "hello w"
+    }
+   ],
+   "error": null
+  },
+  {
+   "name": "header missing fails",
+   "body": "",
+   "headers": {
+    "Server": [
+     "nginx"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "X-Cache",
+     "pattern": "HIT"
+    }
+   ],
+   "error": "Header \"X-Cache\" did not match pattern \"HIT\""
+  },
+  {
+   "name": "header uses the first value",
+   "body": "",
+   "headers": {
+    "Set-Cookie": [
+     "a=1",
+     "b=2"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "Set-Cookie",
+     "pattern": "^a=1"
+    }
+   ],
+   "error": null
+  },
+  {
+   "name": "header ignores later values",
+   "body": "",
+   "headers": {
+    "Set-Cookie": [
+     "a=1",
+     "b=2"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    {
+     "header": "Set-Cookie",
+     "pattern": "^b=2"
+    }
+   ],
+   "error": "Header \"Set-Cookie\" did not match pattern \"^b=2\""
+  },
+  {
+   "name": "header malformed entries are skipped",
+   "body": "",
+   "headers": {
+    "Server": [
+     "nginx"
+    ]
+   },
+   "check_string": null,
+   "absent_string": null,
+   "json_assertions": [],
+   "header_patterns": [
+    "Server",
+    {
+     "header": "",
+     "pattern": "x"
+    },
+    {
+     "header": "Server",
+     "pattern": ""
+    },
+    {
+     "header": "Server"
+    },
+    {
+     "header": 5,
+     "pattern": "x"
+    },
+    {
+     "header": "Server",
+     "pattern": "nginx"
+    }
+   ],
+   "error": null
+  }
+ ],
+ "expected_codes": [
+  {
+   "input": "200",
+   "expected": [
+    200
+   ]
+  },
+  {
+   "input": "200,201",
+   "expected": [
+    200,
+    201
+   ]
+  },
+  {
+   "input": " 200 , 204 ",
+   "expected": [
+    200,
+    204
+   ]
+  },
+  {
+   "input": "",
+   "expected": [
+    200
+   ]
+  },
+  {
+   "input": null,
+   "expected": [
+    200
+   ]
+  },
+  {
+   "input": "abc",
+   "expected": [
+    200
+   ]
+  },
+  {
+   "input": "200-299",
+   "expected": [
+    200
+   ]
+  },
+  {
+   "input": "301,abc,302",
+   "expected": [
+    301,
+    302
+   ]
+  },
+  {
+   "input": "200.9",
+   "expected": [
+    200
+   ]
+  },
+  {
+   "input": "2e2",
+   "expected": [
+    200
+   ]
+  },
+  {
+   "input": ",,",
+   "expected": [
+    200
+   ]
+  }
+ ],
+ "failure_reasons": [
+  {
+   "code": null,
+   "expected": [
+    200
+   ],
+   "error": "Connection refused",
+   "reason": "Request failed: Connection refused"
+  },
+  {
+   "code": null,
+   "expected": [
+    200
+   ],
+   "error": "",
+   "reason": "Request failed before a response was received"
+  },
+  {
+   "code": null,
+   "expected": [
+    200
+   ],
+   "error": null,
+   "reason": "Request failed before a response was received"
+  },
+  {
+   "code": 503,
+   "expected": [
+    200,
+    204
+   ],
+   "error": null,
+   "reason": "Unexpected response status 503 (expected 200, 204)"
+  },
+  {
+   "code": 503,
+   "expected": [
+    200
+   ],
+   "error": "ignored",
+   "reason": "Unexpected response status 503 (expected 200)"
+  },
+  {
+   "code": 200,
+   "expected": [
+    200
+   ],
+   "error": "Check string not found in response body",
+   "reason": "Check string not found in response body"
+  },
+  {
+   "code": 200,
+   "expected": [
+    200
+   ],
+   "error": null,
+   "reason": "Content verification failed"
+  }
+ ]
+}
