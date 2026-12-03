@@ -40,7 +40,7 @@ func (a *Agent) Once(ctx context.Context, monitorID string, w io.Writer) error {
 			continue
 		}
 		started := a.now()
-		out := a.Runner.Run(ctx, check)
+		out := a.execute(ctx, check)
 		encoded, err := json.MarshalIndent(NewResult(check, out, started), "", "  ")
 		if err != nil {
 			return err
@@ -48,7 +48,7 @@ func (a *Agent) Once(ctx context.Context, monitorID string, w io.Writer) error {
 		_, err = fmt.Fprintln(w, string(encoded))
 		return err
 	}
-	return fmt.Errorf("monitor %q is not assigned to this agent (or is not an HTTP check)", monitorID)
+	return fmt.Errorf("monitor %q is not assigned to this agent (or is a check type this agent cannot run)", monitorID)
 }
 
 // CheckConfig validates the configuration without starting: the values, the allowlist, the CA file, the state

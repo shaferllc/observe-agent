@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/shaferllc/observe-agent/internal/httpcheck"
+	"github.com/shaferllc/observe-agent/internal/netcheck"
 	"github.com/shaferllc/observe-agent/internal/transport"
 )
 
@@ -37,10 +38,12 @@ const (
 // Agent is a private agent: it enrolls, polls Observe for its assignments, runs them on a local schedule and posts
 // the results. Only outbound HTTPS connections are made.
 type Agent struct {
-	Cfg     Config
-	State   State
-	Client  *Client
-	Runner  *httpcheck.Runner
+	Cfg    Config
+	State  State
+	Client *Client
+	Runner *httpcheck.Runner
+	// Net runs the TCP, ping and DNS checks; nil leaves those types skipped (as an older agent would).
+	Net     *netcheck.Runner
 	Sched   *Scheduler
 	Sender  *Sender
 	Log     *log.Logger
@@ -368,7 +371,7 @@ func (a *Agent) poll(ctx context.Context) (time.Duration, error) {
 	return wait, nil
 }
 
-// runnable keeps the checks this agent can run: HTTP ones. Ping and DNS checks come with a later release.
+// runnable keeps the checks this agent can run: HTTP, and TCP, ping and DNS when the network runner is wired.
 func (a *Agent) runnable(checks []httpcheck.Check) []httpcheck.Check {
 	out := make([]httpcheck.Check, 0, len(checks))
 	for _, c := range checks {
@@ -376,20 +379,40 @@ func (a *Agent) runnable(checks []httpcheck.Check) []httpcheck.Check {
 		case "", "http", "https":
 			c.Type = "http"
 			out = append(out, c)
+		case "tcp", "ping", "dns":
+			if a.Net != nil {
+				c.Type = strings.ToLower(c.Type)
+				out = append(out, c)
+				continue
+			}
+			a.warnUnsupported(c.Type)
 		default:
-			a.mu.Lock()
-			if a.warnedTypes == nil {
-				a.warnedTypes = map[string]bool{}
-			}
-			first := !a.warnedTypes[c.Type]
-			a.warnedTypes[c.Type] = true
-			a.mu.Unlock()
-			if first {
-				a.logf("this agent version cannot run %q checks yet; they are skipped (upgrade the agent)", c.Type)
-			}
+			a.warnUnsupported(c.Type)
 		}
 	}
 	return out
+}
+
+// warnUnsupported logs once per type that checks of that type are skipped.
+func (a *Agent) warnUnsupported(checkType string) {
+	a.mu.Lock()
+	if a.warnedTypes == nil {
+		a.warnedTypes = map[string]bool{}
+	}
+	first := !a.warnedTypes[checkType]
+	a.warnedTypes[checkType] = true
+	a.mu.Unlock()
+	if first {
+		a.logf("this agent version cannot run %q checks yet; they are skipped (upgrade the agent)", checkType)
+	}
+}
+
+// execute runs one check with the runner for its type.
+func (a *Agent) execute(ctx context.Context, check httpcheck.Check) httpcheck.Outcome {
+	if a.Net != nil && netcheck.Supports(check.Type) {
+		return a.Net.Run(ctx, check)
+	}
+	return a.Runner.Run(ctx, check)
 }
 
 // pollWait is the interval to the next poll. Callers hold a.mu.
@@ -639,7 +662,7 @@ func (a *Agent) runCheck(ctx context.Context, check httpcheck.Check) {
 			a.Sender.Enqueue(NewResult(check, httpcheck.Outcome{ErrorMessage: message, FailureReason: "error"}, checkedAt))
 		}
 	}()
-	out := a.Runner.Run(ctx, check)
+	out := a.execute(ctx, check)
 	if ctx.Err() != nil {
 		return
 	}
@@ -647,12 +670,12 @@ func (a *Agent) runCheck(ctx context.Context, check httpcheck.Check) {
 	confirm := a.confirm
 	a.mu.Unlock()
 	wantsConfirm := check.ConfirmOnFailure == nil || *check.ConfirmOnFailure
-	if !out.Up && !out.Blocked && confirm.Enabled && wantsConfirm {
+	if !out.Up && !out.Blocked && out.ErrorState == "" && confirm.Enabled && wantsConfirm {
 		if !sleep(ctx, time.Duration(confirm.DelayMs)*time.Millisecond) {
 			return
 		}
 		checkedAt = a.now()
-		out = a.Runner.Run(ctx, check)
+		out = a.execute(ctx, check)
 		if ctx.Err() != nil {
 			return
 		}

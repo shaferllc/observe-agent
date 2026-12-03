@@ -48,7 +48,8 @@ const (
 // are accepted.
 type Check struct {
 	MonitorID string
-	// Type is the check type: "http" (also when the assignment does not say). Other types are not run yet.
+	// Type is the check type: "http" (also when the assignment does not say), "tcp", "ping" or "dns". The HTTP fields
+	// below are for http; the network fields after them for the others (package netcheck).
 	Type             string
 	IntervalSeconds  int
 	TimeoutSeconds   int
@@ -61,26 +62,50 @@ type Check struct {
 	MaxRedirects     int
 	UserAgent        string
 	ConfirmOnFailure *bool
+
+	// Host is the TCP or ping target (a name or an IP); Port is the TCP port.
+	Host string
+	Port int
+	// SendString is written after a TCP connect; ExpectedResponse must then be in what comes back.
+	SendString       string
+	ExpectedResponse string
+	// Count is how many echo requests a ping check sends.
+	Count int
+	// Name, RecordType, Expected and Resolver describe a DNS check: Expected is comma-separated values that must all
+	// be in the answer; Resolver is an IP (optionally with a port), empty for the system resolver.
+	Name       string
+	RecordType string
+	Expected   string
+	Resolver   string
 }
 
 // field names the assignment may use for each setting, first match wins.
 var checkFieldAliases = map[string][]string{
-	"monitor_id":       {"monitor_id", "id", "site_id"},
-	"type":             {"type", "uptime_target_type"},
-	"interval":         {"interval_s", "interval_seconds"},
-	"timeout":          {"timeout_s", "uptime_timeout_seconds", "timeout_seconds"},
-	"url":              {"url"},
-	"method":           {"method", "uptime_check_method"},
-	"expected_codes":   {"expected_codes", "uptime_expected_codes"},
-	"check_string":     {"check_string", "uptime_check_string"},
-	"absent_string":    {"absent_string", "uptime_check_absent_string"},
-	"json_assertions":  {"json_assertions", "uptime_check_json_assertions"},
-	"header_patterns":  {"header_patterns", "uptime_check_header_patterns"},
-	"body":             {"body", "uptime_check_body"},
-	"headers":          {"headers", "uptime_check_headers"},
-	"max_redirects":    {"max_redirects", "uptime_max_redirects"},
-	"user_agent":       {"user_agent"},
-	"confirm_on_error": {"confirm_on_failure"},
+	"monitor_id":        {"monitor_id", "id", "site_id"},
+	"type":              {"type", "uptime_target_type"},
+	"interval":          {"interval_s", "interval_seconds"},
+	"timeout":           {"timeout_s", "uptime_timeout_seconds", "timeout_seconds"},
+	"url":               {"url"},
+	"method":            {"method", "uptime_check_method"},
+	"expected_codes":    {"expected_codes", "uptime_expected_codes"},
+	"check_string":      {"check_string", "uptime_check_string"},
+	"absent_string":     {"absent_string", "uptime_check_absent_string"},
+	"json_assertions":   {"json_assertions", "uptime_check_json_assertions"},
+	"header_patterns":   {"header_patterns", "uptime_check_header_patterns"},
+	"body":              {"body", "uptime_check_body"},
+	"headers":           {"headers", "uptime_check_headers"},
+	"max_redirects":     {"max_redirects", "uptime_max_redirects"},
+	"user_agent":        {"user_agent"},
+	"confirm_on_error":  {"confirm_on_failure"},
+	"host":              {"host"},
+	"port":              {"port"},
+	"send_string":       {"send_string"},
+	"expected_response": {"expected_response"},
+	"count":             {"count"},
+	"name":              {"name"},
+	"record_type":       {"record_type"},
+	"expected":          {"expected"},
+	"resolver":          {"resolver"},
 }
 
 // UnmarshalJSON reads an assignment entry, tolerating the alias names and PHP's habit of encoding an empty array
@@ -127,6 +152,16 @@ func (c *Check) UnmarshalJSON(data []byte) error {
 		ExpectedCodes:   expectedCodesText(raw, get),
 		MaxRedirects:    clampRedirects(number("max_redirects", 5)),
 		UserAgent:       text("user_agent"),
+
+		Host:             text("host"),
+		Port:             number("port", 0),
+		SendString:       text("send_string"),
+		ExpectedResponse: text("expected_response"),
+		Count:            number("count", 0),
+		Name:             text("name"),
+		RecordType:       strings.ToUpper(text("record_type")),
+		Expected:         text("expected"),
+		Resolver:         text("resolver"),
 	}
 	if c.Type == "" {
 		c.Type = "http"
@@ -208,6 +243,9 @@ func scalarText(v json.RawMessage) string {
 	return ""
 }
 
+// ErrorICMPUnavailable is the ErrorState of a ping check on a host that allows no ICMP sockets.
+const ErrorICMPUnavailable = "icmp_unavailable"
+
 // Outcome is what one run of a check found.
 type Outcome struct {
 	Up             bool
@@ -221,6 +259,9 @@ type Outcome struct {
 	BodySnippet  string
 	Headers      map[string]string
 	TLSExpiresAt *time.Time
+	// ErrorState is set when the check could not be run at all (ErrorICMPUnavailable): neither up nor down, so Observe
+	// records no verdict and opens no incident.
+	ErrorState string
 	// Blocked is true when the agent's own policy refused the target; there is no point confirming that.
 	Blocked bool
 }

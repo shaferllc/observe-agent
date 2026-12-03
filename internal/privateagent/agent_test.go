@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/shaferllc/observe-agent/internal/httpcheck"
+	"github.com/shaferllc/observe-agent/internal/netcheck"
 )
 
 // testAgent is an agent wired to the fake, with every interval shortened.
@@ -475,5 +480,82 @@ func TestAnAssignmentAnswerOverTheReadCapIsAClearError(t *testing.T) {
 	_ = stop()
 	if !strings.Contains(logs.String(), "too many checks") {
 		t.Fatalf("the log should say what to do:\n%.500s", logs.String())
+	}
+}
+
+// noICMP is a ping runner on a host that allows no ICMP sockets.
+func noICMP() *netcheck.Runner {
+	return &netcheck.Runner{
+		Policy:     allowEverything{},
+		ListenICMP: func(string, string) (netcheck.ICMPConn, error) { return nil, os.ErrPermission },
+	}
+}
+
+type allowEverything struct{}
+
+func (allowEverything) CheckHost(context.Context, string) error { return nil }
+func (allowEverything) CheckAddr(string, netip.Addr) error      { return nil }
+
+func TestAgentRunsATCPCheckAndReportsItWithoutHTTPFields(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	f := newFakeObserve(t)
+	f.set(func() {
+		f.assignments["checks"] = []any{map[string]any{"monitor_id": "tcp-1", "type": "tcp", "interval_s": 3600, "timeout_s": 5, "host": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port}}
+	})
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	a.Net.Policy = allowEverything{}
+	stop := runAgent(t, a)
+	waitFor(t, "a result", func() bool { return len(f.received()) >= 1 })
+	_ = stop()
+	got := f.received()[0]
+	if !got.Up || got.Type != "tcp" || got.ResponseCode != nil || got.TTFBMs != nil || got.ErrorState != "" {
+		t.Fatalf("result %+v", got)
+	}
+}
+
+func TestAPingWithoutICMPIsReportedAsUnavailableAndNotConfirmed(t *testing.T) {
+	var attempts atomic.Int32
+	pinger := noICMP()
+	listen := pinger.ListenICMP
+	pinger.ListenICMP = func(n, addr string) (netcheck.ICMPConn, error) { attempts.Add(1); return listen(n, addr) }
+	f := newFakeObserve(t)
+	f.set(func() {
+		f.assignments["confirm"] = map[string]any{"enabled": true, "delay_ms": 10}
+		f.assignments["checks"] = []any{map[string]any{"monitor_id": "ping-1", "type": "ping", "interval_s": 3600, "timeout_s": 5, "host": "10.0.0.9", "count": 3}}
+	})
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	a.Net = pinger
+	stop := runAgent(t, a)
+	waitFor(t, "a result", func() bool { return len(f.received()) >= 1 })
+	_ = stop()
+	got := f.received()[0]
+	if got.Up || got.ErrorState != "icmp_unavailable" {
+		t.Fatalf("result %+v", got)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("%d socket attempts: the unavailable state must not be confirmed with a second run", attempts.Load())
+	}
+}
+
+func TestNetworkChecksAreSkippedWhenTheAgentHasNoNetworkRunner(t *testing.T) {
+	f := newFakeObserve(t)
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	a.Net = nil
+	kept := a.runnable([]httpcheck.Check{{MonitorID: "a", Type: "tcp"}, {MonitorID: "b", Type: "http"}})
+	if len(kept) != 1 || kept[0].MonitorID != "b" {
+		t.Fatalf("kept %+v", kept)
 	}
 }

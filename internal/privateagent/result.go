@@ -22,6 +22,8 @@ type Result struct {
 	FailureReason       *string           `json:"failure_reason"`
 	ResponseBodySnippet *string           `json:"response_body_snippet"`
 	ResponseHeaders     map[string]string `json:"response_headers"`
+	// ErrorState is sent only when the check could not run (icmp_unavailable): Observe then records no verdict.
+	ErrorState string `json:"error_state,omitempty"`
 }
 
 // NewResult turns an outcome into a result for the check, stamped with the time the check started.
@@ -38,6 +40,7 @@ func NewResult(check httpcheck.Check, out httpcheck.Outcome, checkedAt time.Time
 		DownloadMs:     out.DownloadMs,
 		ErrorMessage:   textOrNil(out.ErrorMessage),
 		FailureReason:  textOrNil(out.FailureReason),
+		ErrorState:     out.ErrorState,
 	}
 	if out.BodySnippet != "" {
 		r.ResponseBodySnippet = &out.BodySnippet
