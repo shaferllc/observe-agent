@@ -72,7 +72,35 @@ type Agent struct {
 	announcedNews string
 	// confirmJobs tracks running confirm jobs, so a shutdown waits for their results.
 	confirmJobs sync.WaitGroup
+	// slots bounds the checks in flight at once, the scheduler's and confirm jobs' together (Concurrency).
+	slots     chan struct{}
+	slotsOnce sync.Once
 }
+
+// checkSlots is the semaphore shared by scheduled checks and confirm jobs: Concurrency slots (defaultConcurrent
+// when unset).
+func (a *Agent) checkSlots() chan struct{} {
+	a.slotsOnce.Do(func() {
+		limit := a.Concurrency
+		if limit <= 0 {
+			limit = defaultConcurrent
+		}
+		a.slots = make(chan struct{}, limit)
+	})
+	return a.slots
+}
+
+// acquireSlot waits for a free check slot; false when ctx ends first.
+func (a *Agent) acquireSlot(ctx context.Context) bool {
+	select {
+	case a.checkSlots() <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (a *Agent) releaseSlot() { <-a.checkSlots() }
 
 func (a *Agent) now() time.Time {
 	if a.Now != nil {
@@ -435,7 +463,9 @@ func (a *Agent) leaseLapsed(now time.Time) bool {
 }
 
 // startConfirmJobs runs each confirm job once, in the background, and queues its answer with the job's token. A job
-// past its deadline, or of a type this agent can't run, is skipped.
+// past its deadline, or of a type this agent can't run, is skipped. Jobs take check slots like scheduled checks, so
+// a burst of them never runs more than Concurrency checks at once; one still waiting for a slot at its deadline is
+// dropped (Observe has decided without it).
 func (a *Agent) startConfirmJobs(ctx context.Context, jobs []ConfirmJob, now time.Time) {
 	for _, job := range jobs {
 		if job.Token == "" || (job.Deadline > 0 && now.Unix() >= job.Deadline) {
@@ -451,8 +481,16 @@ func (a *Agent) startConfirmJobs(ctx context.Context, jobs []ConfirmJob, now tim
 		}
 		check = runnable[0]
 		a.confirmJobs.Add(1)
+		deadline := job.Deadline
 		go func() {
 			defer a.confirmJobs.Done()
+			if !a.acquireSlot(ctx) {
+				return
+			}
+			defer a.releaseSlot()
+			if deadline > 0 && a.now().Unix() >= deadline {
+				return
+			}
 			a.runConfirmJob(ctx, check, job.Token)
 		}()
 	}
@@ -617,12 +655,11 @@ func credentialPrefix(credential string) string {
 	return credential
 }
 
-// checkRunner is the scheduler's driver: it hands due checks to goroutines, a bounded number at a time.
+// checkRunner is the scheduler's driver: it hands due checks to goroutines, a bounded number at a time (the agent's
+// check slots, shared with confirm jobs).
 type checkRunner struct {
-	agent    *Agent
-	wg       sync.WaitGroup
-	mu       sync.Mutex
-	inFlight int
+	agent *Agent
+	wg    sync.WaitGroup
 }
 
 func (r *checkRunner) wait() { r.wg.Wait() }
@@ -633,10 +670,7 @@ func (r *checkRunner) loop(ctx context.Context) {
 	if tick <= 0 {
 		tick = defaultTick
 	}
-	limit := a.Concurrency
-	if limit <= 0 {
-		limit = defaultConcurrent
-	}
+	slots := a.checkSlots()
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 	for {
@@ -662,24 +696,19 @@ func (r *checkRunner) loop(ctx context.Context) {
 				a.logf("the lease from Observe ran out: %d group check(s) handed back to the group's other agents until Observe answers", n)
 			}
 		}
-		r.mu.Lock()
-		free := limit - r.inFlight
-		r.mu.Unlock()
+		free := cap(slots) - len(slots)
 		if free <= 0 {
 			continue
 		}
 		for _, check := range a.Sched.Due(now, free) {
-			r.mu.Lock()
-			r.inFlight++
-			r.mu.Unlock()
 			r.wg.Add(1)
 			go func() {
 				defer r.wg.Done()
-				defer func() {
-					r.mu.Lock()
-					r.inFlight--
-					r.mu.Unlock()
-				}()
+				if !a.acquireSlot(ctx) {
+					a.Sched.Done(check.MonitorID, a.now())
+					return
+				}
+				defer a.releaseSlot()
 				a.runCheck(ctx, check)
 				a.Sched.Done(check.MonitorID, a.now())
 			}()

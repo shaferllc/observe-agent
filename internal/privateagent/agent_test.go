@@ -3,6 +3,7 @@ package privateagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -503,6 +504,48 @@ func TestConfirmJobRunsOnceAndAnswersWithItsToken(t *testing.T) {
 	}
 	if hits.Load() != 1 || late.Load() != 0 || a.Sched.Len() != 0 {
 		t.Fatalf("hits=%d late=%d scheduled=%d: a confirm job runs once and isn't scheduled; one past its deadline is skipped", hits.Load(), late.Load(), a.Sched.Len())
+	}
+}
+
+func TestConfirmJobsShareTheAgentsConcurrencyLimit(t *testing.T) {
+	var inFlight, peak atomic.Int32
+	release := make(chan struct{})
+	site := target(t, func(w http.ResponseWriter, r *http.Request) {
+		now := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			old := peak.Load()
+			if now <= old || peak.CompareAndSwap(old, now) {
+				break
+			}
+		}
+		<-release
+	})
+	f := newFakeObserve(t)
+	f.set(func() {
+		f.assignments["version"] = "v1"
+		jobs := []any{}
+		for i := range 5 {
+			id := fmt.Sprintf("mon-%d", i)
+			jobs = append(jobs, map[string]any{"monitor_id": id, "token": "tok-" + id, "deadline": time.Now().Add(time.Minute).Unix(), "check": checkFor(site.URL, map[string]any{"monitor_id": id})})
+		}
+		f.assignments["confirm_jobs"] = jobs
+	})
+	a := testAgent(t, f, t.TempDir(), "obe_enroll_good")
+	a.Concurrency = 2
+	stop := runAgent(t, a)
+	waitFor(t, "two confirm checks in flight", func() bool { return inFlight.Load() == 2 })
+	time.Sleep(150 * time.Millisecond)
+	if got := inFlight.Load(); got != 2 {
+		t.Fatalf("%d confirm checks in flight with Concurrency 2", got)
+	}
+	close(release)
+	waitFor(t, "all five answers", func() bool { return len(f.received()) >= 5 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if peak.Load() > 2 {
+		t.Fatalf("peak %d checks in flight, want at most 2", peak.Load())
 	}
 }
 
