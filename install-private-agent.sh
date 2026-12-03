@@ -206,7 +206,8 @@ __LAUNCHD_PLIST__
 PLIST
     awk -v envfile="$TMP/environment" '/<!-- ENVIRONMENT -->/ { while ((getline l < envfile) > 0) print l; next } { print }' "$TMP/plist.template" > "$TMP/plist"
     launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
-    install -m 0644 -o root -g wheel "$TMP/plist" "$PLIST"
+    # 0600: the settings (the enroll token until it is spent, proxy credentials) must not be readable by other users.
+    install -m 0600 -o root -g wheel "$TMP/plist" "$PLIST"
     launchctl bootstrap system "$PLIST"
   }
   write_plist
